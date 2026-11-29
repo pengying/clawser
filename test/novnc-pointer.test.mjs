@@ -116,6 +116,7 @@ async function fixture(t, { clipboardBridge = false, retained = false, focus } =
       if (path.endsWith('/focus')) {
         if (!focus) { response.writeHead(404); return response.end('{}'); }
         focus.requests++;
+        if (focus.delayMs) await new Promise(resolve => setTimeout(resolve, focus.delayMs));
         response.setHeader('Content-Type', 'application/json');
         return response.end(JSON.stringify(focus.answer));
       }
@@ -666,19 +667,39 @@ test('a tap that focuses a remote text field opens the keyboard with that field�
   await waitFor(`document.activeElement?.id !== 'keyboard-input'`, 'a tap away from any field closes the keyboard it opened');
 });
 
-test('a keyboard the owner opened stays open when a tap lands outside a field', { skip: noVncSkip }, async t => {
-  const focus = { answer: { kind: 'none' }, requests: 0 };
+test('a keyboard the owner opened closes when a tap lands outside any field, and stays open when the check cannot tell', { skip: noVncSkip }, async t => {
+  const focus = { answer: { kind: 'unknown' }, requests: 0 };
   const { tap, keyboard, press, evaluate, waitFor } = await phone(t, focus);
   await press('#bar-tab');
   await waitFor('!__viewer.barHidden()', 'a tap on the tab brings the bar back');
   await evaluate(`document.querySelector('#keyboard').click()`);
   assert.equal((await keyboard()).open, true);
-  // The bar stays open, as it is while someone types. This tap lands below it.
+  // The bar stays open, as it is while someone types. These taps land below it.
   await tap(640, 680);
   for (let n = 0; n < 100 && focus.requests < 1; n++) await pause(20);
   assert.ok(focus.requests >= 1, 'the tap was checked');
   await pause(900);
-  assert.equal((await keyboard()).open, true, 'the owner’s keyboard is left alone');
+  assert.equal((await keyboard()).open, true, 'an unknown answer leaves the owner’s keyboard alone');
+  // Left open on a phone, it would come back on every later tap, even on buttons and plain text.
+  focus.answer = { kind: 'none' };
+  await tap(640, 680);
+  await waitFor(`document.activeElement?.id !== 'keyboard-input'`, 'a tap outside any field closes the owner’s keyboard');
+  assert.equal((await keyboard()).pressed, 'false');
+});
+
+test('a focus check still running when the owner presses Keyboard does not close that keyboard', { skip: noVncSkip }, async t => {
+  const focus = { answer: { kind: 'none' }, requests: 0, delayMs: 600 };
+  const { tap, keyboard, press, evaluate, waitFor } = await phone(t, focus);
+  await tap(640, 680);
+  for (let n = 0; n < 100 && focus.requests < 1; n++) await pause(20);
+  assert.ok(focus.requests >= 1, 'the tap is being checked');
+  // Its answer, none, is still on the way when the owner opens the keyboard.
+  await press('#bar-tab');
+  await waitFor('!__viewer.barHidden()', 'a tap on the tab brings the bar back');
+  await evaluate(`document.querySelector('#keyboard').click()`);
+  assert.equal((await keyboard()).open, true);
+  await pause(2500);
+  assert.equal((await keyboard()).open, true, 'an answer about an earlier tap leaves the owner’s keyboard open');
 });
 
 test('Chrome’s own toolbar opens the keyboard only for a tap at the top of the browser', { skip: noVncSkip }, async t => {

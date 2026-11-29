@@ -687,24 +687,26 @@ function openKeyboard(inputMode = 'text') {
 }
 document.getElementById('keyboard').addEventListener('click', () => {
   if (!controlReady || accessEnded) return;
-  autoKeyboard = false;
+  // The owner decides the keyboard now. A focus check still running for an earlier tap must not undo that.
+  touchCount++;
   if (document.activeElement === keyboardInput) { keyboardInput.blur(); return; }
   openKeyboard();
 });
 
 // After a tap, ask the gateway what the agent's browser focused, and open or close this keyboard to match.
 // Phones open a keyboard only shortly after a tap, so this runs once per tap and never on its own.
-// It closes only a keyboard it opened itself, never one the owner opened with the Keyboard button.
+// A tap that lands outside any field closes the keyboard, also one the owner opened with the Keyboard button: a phone
+// re-opens a keyboard on every tap while its input has focus, even a tap on a button or plain text. An unknown answer
+// (for example a page blocked by a dialog) leaves the keyboard as it is.
 // A tap that lands while a check is running gets one more check afterwards, so a double tap's selection is seen.
 // After a hold or drag the keyboard is left as it is. A hold or a double tap also offers the Copy / Paste bar at offer.
 const toolbarBandPx = 100;
-let autoKeyboard = false;
 let focusCheck, focusRecheck;
-function checkFocusAfterTap(framebufferY, { keyboard = true, offer } = {}) {
+function checkFocusAfterTap(framebufferY, { keyboard = true, offer, touch = touchCount } = {}) {
   const connection = activeConnection;
   if (!connection?.capabilities.focus || !controlReady || accessEnded) return;
-  if (focusCheck) { focusRecheck = { framebufferY, keyboard: keyboard || focusRecheck?.keyboard === true, offer: offer || focusRecheck?.offer }; return; }
-  const touch = touchCount;
+  // A queued check keeps the touch it was asked for, so a later Keyboard press or tap still makes its answer stale.
+  if (focusCheck) { focusRecheck = { framebufferY, keyboard: keyboard || focusRecheck?.keyboard === true, offer: offer || focusRecheck?.offer, touch }; return; }
   focusCheck = (async () => {
     let answer;
     for (const wait of [150, 350]) {
@@ -719,9 +721,9 @@ function checkFocusAfterTap(framebufferY, { keyboard = true, offer } = {}) {
     if (!keyboard) return;
     // After a newer touch this answer is out of date. That touch decides an open keyboard, for example one the address bar opened.
     if (touch !== touchCount && document.activeElement === keyboardInput) return;
-    if (answer.kind === 'editable') { openKeyboard(answer.inputMode); autoKeyboard = true; }
-    else if (answer.kind === 'browser-ui' && framebufferY < toolbarBandPx) { openKeyboard('url'); autoKeyboard = true; }
-    else if (answer.kind === 'none' && autoKeyboard && document.activeElement === keyboardInput) keyboardInput.blur();
+    if (answer.kind === 'editable') openKeyboard(answer.inputMode);
+    else if (answer.kind === 'browser-ui' && framebufferY < toolbarBandPx) openKeyboard('url');
+    else if (answer.kind === 'none' && document.activeElement === keyboardInput) keyboardInput.blur();
   })().finally(() => {
     focusCheck = undefined;
     const next = focusRecheck;
@@ -741,7 +743,6 @@ function onAddressBar(fb) {
 // A tap on the address bar opens the URL keyboard straight away. A double tap there selects a word, so it also offers Copy and Paste.
 function tapAddressBar(at, repeat) {
   openKeyboard('url');
-  autoKeyboard = true;
   if (repeat) offerQuickActions(at.x, at.y, { kind: 'editable', selected: true });
 }
 // The Copy / Paste bar for a hold or a drag. fb is where it started, at is where the bar goes.
@@ -755,7 +756,6 @@ keyboardInput.addEventListener('focus', () => {
   if (activeConnection) activeConnection.instance.focusOnClick = false;
 });
 keyboardInput.addEventListener('blur', () => {
-  autoKeyboard = false;
   document.getElementById('keyboard').setAttribute('aria-pressed', 'false');
   if (activeConnection) activeConnection.instance.focusOnClick = controlReady;
 });
