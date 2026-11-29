@@ -32,13 +32,20 @@ const PAGE = `<!doctype html><body style="margin:0">
   <p id="words" style="position:absolute;left:10px;top:282px;width:260px;margin:0">quiet words to select</p>
   <iframe id="frame" src="/inner" style="position:absolute;left:300px;top:10px;width:300px;height:60px"></iframe>
   <iframe id="cross" src="http://localhost:PORT/inner" style="position:absolute;left:300px;top:90px;width:300px;height:60px"></iframe>
+  <iframe id="sibling" src="http://127.0.0.1:SIBLING/inner" style="position:absolute;left:300px;top:170px;width:300px;height:60px"></iframe>
 </body>`;
+// More same-site frames than the check reads, with the field in the last one.
+const MANY = '<!doctype html><body style="margin:0">' + Array.from({ length: 33 }, () => '<iframe src="http://127.0.0.1:SIBLING/inner" style="width:60px;height:30px"></iframe>').join('') + '</body>';
 const INNER = '<!doctype html><body style="margin:0"><input id="card" inputmode="numeric" value="4242" style="width:260px;height:24px"></body>';
 
 // A windowed Chrome on a private display, so Chrome's own toolbar exists and can take focus.
 async function windowedChrome(t) {
   const display = await startX({ numbered: true });
-  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(req.url.startsWith('/inner') ? INNER : PAGE.replace('PORT', server.address().port)); });
+  // Another origin on the same site (another port), like payments.google.com inside play.google.com.
+  // Chrome keeps it in the page's process, so it has no target of its own.
+  const sibling = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(INNER); });
+  await new Promise(resolve => sibling.listen(0, '127.0.0.1', resolve));
+  const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(req.url.startsWith('/inner') ? INNER : req.url.startsWith('/many') ? MANY.replaceAll('SIBLING', sibling.address().port) : PAGE.replace('PORT', server.address().port).replace('SIBLING', sibling.address().port)); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const profile = await mkdtemp(join(tmpdir(), 'focus-state-'));
   const wm = spawn('openbox', [], { env: display.env, stdio: 'ignore' });
@@ -52,7 +59,7 @@ async function windowedChrome(t) {
     for (const page of pages) page.close();
     if (chrome.exitCode === null && chrome.signalCode === null) { const exited = once(chrome, 'exit'); chrome.kill('SIGTERM'); await exited; }
     if (wm.exitCode === null && wm.signalCode === null) { const exited = once(wm, 'exit'); wm.kill('SIGTERM'); await exited; }
-    server.close();
+    server.close(); sibling.close();
     await display.stop();
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
@@ -100,7 +107,17 @@ def click(px,py):
   t.XTestFakeMotionEvent(d,-1,px,py,0); t.XTestFakeButtonEvent(d,1,1,0); t.XTestFakeButtonEvent(d,1,0,0); x.XFlush(d)
 ${script}
 time.sleep(0.4)`], { env: display.env });
-  return { runtime: { cdpUrl, tabs }, evaluate, x, focusElement, page, cross, cdpUrl };
+  // The same-site frame is reachable only through the page's own frame tree.
+  const focusSibling = async () => {
+    const tree = (await page.send('Page.getFrameTree')).frameTree;
+    const frame = tree.childFrames.find(child => child.frame.url.startsWith('http://127.0.0.1:' + sibling.address().port));
+    assert.ok(frame, 'the same-site frame shares the page target');
+    const world = await page.send('Page.createIsolatedWorld', { frameId: frame.frame.id, worldName: 'test-focus' });
+    const reply = await page.send('Runtime.evaluate', { contextId: world.executionContextId, expression: 'document.getElementById("card").focus()', userGesture: true });
+    assert.ok(!reply.exceptionDetails, 'focus the same-site card field');
+    await pause(100);
+  };
+  return { runtime: { cdpUrl, tabs }, evaluate, x, focusElement, focusSibling, page, cross, cdpUrl, base: `http://127.0.0.1:${server.address().port}` };
 }
 
 test('the focused field is reported with its keyboard type and never its contents', { skip, timeout: 120_000 }, async t => {
@@ -127,6 +144,31 @@ test('the focused field is reported with its keyboard type and never its content
   assert.deepEqual(await readFocus(chrome.runtime), { kind: 'editable', inputMode: 'numeric', multiline: false }, 'cross-site frame');
   await chrome.focusElement('document.getElementById("plain")');
   assert.deepEqual(await readFocus(chrome.runtime), { kind: 'none' }, 'focus left the cross-site frame');
+  // A cross-origin frame on the same site, such as Google Payments inside Play Console, shares the page target.
+  await chrome.focusSibling();
+  assert.deepEqual(await readFocus(chrome.runtime), { kind: 'editable', inputMode: 'numeric', multiline: false }, 'same-site cross-origin frame');
+  await chrome.focusElement('document.getElementById("plain")');
+  assert.deepEqual(await readFocus(chrome.runtime), { kind: 'none' }, 'focus left the same-site frame');
+});
+
+test('a focused frame the check does not reach is reported as unknown, never as none', { skip, timeout: 120_000 }, async t => {
+  const chrome = await windowedChrome(t);
+  await chrome.page.send('Page.navigate', { url: chrome.base + '/many' });
+  let frames = [];
+  for (let attempt = 0; attempt < 200 && frames.length < 33; attempt++) {
+    frames = (await chrome.page.send('Page.getFrameTree')).frameTree.childFrames || [];
+    if (frames.length < 33) await pause(50);
+  }
+  assert.equal(frames.length, 33, 'all 33 same-site frames share the page target');
+  const last = frames.at(-1);
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const world = await chrome.page.send('Page.createIsolatedWorld', { frameId: last.frame.id, worldName: 'test-focus' });
+    const reply = await chrome.page.send('Runtime.evaluate', { contextId: world.executionContextId, expression: 'document.getElementById("card")?.focus(), document.activeElement?.id', returnByValue: true, userGesture: true });
+    if (reply.result?.value === 'card') break;
+    await pause(50);
+  }
+  await pause(100);
+  assert.deepEqual(await readFocus(chrome.runtime), { kind: 'unknown' }, 'the 33rd frame is past the frames it reads');
 });
 
 test('selected text is reported as a yes, never as the text', { skip, timeout: 120_000 }, async t => {

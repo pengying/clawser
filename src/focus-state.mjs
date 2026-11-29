@@ -39,10 +39,35 @@ async function inspect(target, origin, deadline) {
   const page = new CdpConnection({ commandTimeoutMs: Math.max(100, deadline - Date.now()) });
   try {
     await page.connect(endpoint.href);
-    const tree = await page.send('Page.getFrameTree');
-    const world = await page.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'clawser-focus' });
-    const reply = await page.send('Runtime.evaluate', { expression: EXPRESSION, contextId: world.executionContextId, returnByValue: true });
-    return reply.exceptionDetails ? undefined : reply.result?.value;
+    const probe = async frameId => {
+      try {
+        const world = await page.send('Page.createIsolatedWorld', { frameId, worldName: 'clawser-focus' });
+        const reply = await page.send('Runtime.evaluate', { expression: EXPRESSION, contextId: world.executionContextId, returnByValue: true });
+        return reply.exceptionDetails ? undefined : reply.result?.value;
+      } catch { return undefined; }
+    };
+    let node = (await page.send('Page.getFrameTree')).frameTree;
+    const top = await probe(node.frame.id);
+    if (!top) return undefined;
+    // A cross-origin frame on the same site (payments.google.com inside play.google.com) runs in this target's
+    // process, so it has no target of its own and the page cannot read into it. Follow the focused frame down
+    // this target's frame tree: only frames on the focus path report document.hasFocus(). Frames in another
+    // process are not in this tree; they are separate iframe targets.
+    // Anything it cannot read (a failed frame, more frames than it checks, a deeper chain, the deadline) makes the
+    // answer unknown rather than none, so a keyboard is never closed on a guess.
+    let state = top, unreadable = false;
+    const deeper = () => state.focused && state.frame && !state.inputMode && node.childFrames?.length > 0;
+    for (let depth = 0; deeper(); depth++) {
+      if (depth >= 8 || Date.now() >= deadline) { unreadable = true; break; }
+      const children = node.childFrames.slice(0, 32);
+      const states = await Promise.all(children.map(child => probe(child.frame.id)));
+      const index = states.findIndex(child => child?.focused);
+      if (index < 0) { unreadable = states.some(child => !child) || node.childFrames.length > children.length; break; }
+      node = children[index]; state = states[index];
+    }
+    if (state === top) return unreadable ? { ...top, unreadable } : top;
+    const { visible, focused } = top;
+    return { ...state, visible, focused, ...(unreadable ? { unreadable } : {}) };
   } catch { return undefined; } finally { page.close(); }
 }
 
@@ -77,5 +102,8 @@ export async function readFocus(runtime, { timeoutMs = 1500 } = {}) {
   const frames = targets.filter(({ tab }) => tab.type === 'iframe').map(({ tab }) => byId.get(tab.id));
   const inner = frames.find(state => state?.focused && (state.inputMode || state.selected));
   if (inner) return answer(inner);
-  return { kind: frames.some(state => !state) ? 'unknown' : 'none' };
+  // Focus that ends on a plain element inside a cross-site frame is a sure none, whatever else could not be read.
+  const settled = frames.find(state => state?.focused && !state.frame && !state.unreadable);
+  if (settled) return answer(settled);
+  return { kind: front.state.unreadable || frames.some(state => !state || state.unreadable) ? 'unknown' : 'none' };
 }
