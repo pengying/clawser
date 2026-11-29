@@ -1,6 +1,6 @@
 {
   "name": "@pengying/clawser",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Step into your OpenClaw agent's browser from your phone for a CAPTCHA, login or 2FA, then hand it back. One-use private links, no app or VPN.",
   "type": "module",
   "main": "./index.mjs",
