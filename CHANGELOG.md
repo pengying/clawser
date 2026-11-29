@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 1.1.0
 
 - Tapping a card field in Google's payment form (for example Play Console's sign-up fee) now opens your phone's keyboard. The form runs in a frame from another origin on the same site (payments.google.com inside play.google.com). Chrome keeps such a frame in the page's own process, so it has no debugging target of its own and the page cannot read into it, and the focus check answered that nothing was focused. The check now follows the focused frame down the page's frame tree. A frame it cannot read, more nested frames than it checks, or running out of time now answers "unknown", which leaves the keyboard as it is, rather than "nothing focused".
 - A tap outside any text field now closes the phone keyboard even when you opened it with the Keyboard button. Before, that keyboard stayed tied to its hidden input, and Android brought it back on every later tap, even on buttons and plain text. When the check cannot tell what was tapped, the keyboard stays open. A check still running for an earlier tap no longer closes a keyboard you open with the button in the meantime.
