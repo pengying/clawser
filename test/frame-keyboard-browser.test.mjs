@@ -31,7 +31,7 @@ async function fixture(t) {
   };
   const server = createServer(handler), other = createServer(handler);
   await Promise.all([new Promise(resolve => server.listen(0, '127.0.0.1', resolve)), new Promise(resolve => other.listen(0, '127.0.0.1', resolve))]);
-  const chrome = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable', ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--site-per-process', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${directory}`], { stdio: 'ignore' });
+  const chrome = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable', ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--site-per-process', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${directory}`], { stdio: 'ignore' });
   let remote, connection, handoff, messages = [], current = true;
   t.after(async () => {
     releaseNavigation?.(); await connection?.close(); remote?.close(); await handoff?.close();

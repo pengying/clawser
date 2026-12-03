@@ -73,7 +73,7 @@ async function runCase(mode) {
       '--disable-background-networking', '--disable-component-update', '--disable-default-apps', '--disable-sync',
       '--metrics-recording-only', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
       `--user-data-dir=${profileDir}`, '--window-size=900,700',
-      ...(mode === 'headed' ? ['--ozone-platform=wayland'] : ['--headless=new']), url,
+      ...(mode === 'headed' ? ['--ozone-platform=wayland'] : ['--headless=new']), '--password-store=basic', url,
     ];
     chrome = spawn(chromePath, args, { env: process.env, stdio: ['ignore', 'ignore', 'pipe'], detached: true });
     chrome.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-12000); });

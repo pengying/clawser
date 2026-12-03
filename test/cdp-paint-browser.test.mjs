@@ -14,7 +14,7 @@ test('discard-only paint assistance preserves viewport and another CDP session e
  const directory=await mkdtemp(join(tmpdir(),'paint-geometry-'));
  const fixture=createServer((_req,res)=>{res.setHeader('content-type','text/html');res.end('<style>body{height:2400px}</style><input id=field>');});
  await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
- const chrome=spawn(process.env.CHROME_BIN||'/usr/bin/google-chrome-stable',['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--remote-debugging-port=0',`--user-data-dir=${directory}`],{stdio:'ignore'});
+ const chrome=spawn(process.env.CHROME_BIN||'/usr/bin/google-chrome-stable',['--headless=new','--password-store=basic','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--remote-debugging-port=0',`--user-data-dir=${directory}`],{stdio:'ignore'});
  let remote,connection;
  t.after(async()=>{await connection?.close();remote?.close();fixture.closeAllConnections();await new Promise(resolve=>fixture.close(resolve));if(chrome.exitCode===null){const exited=once(chrome,'exit');chrome.kill('SIGTERM');await Promise.race([exited,pause(3000)]);if(chrome.exitCode===null)chrome.kill('SIGKILL');}await rm(directory,{recursive:true,force:true,maxRetries:3});});
  const port=await until(async()=>(await readFile(join(directory,'DevToolsActivePort'),'utf8')).split('\n')[0]),base=`http://127.0.0.1:${port}`;

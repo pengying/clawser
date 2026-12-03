@@ -159,7 +159,7 @@ async function fixture(t, { clipboardBridge = false, retained = false, focus } =
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   chrome = spawn(chromePath, [
-    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+    '--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
   ], { stdio: 'ignore' });
   let port;
