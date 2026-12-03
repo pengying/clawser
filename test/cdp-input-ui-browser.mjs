@@ -20,7 +20,7 @@ const fixture=createServer((req,res)=>{
 });
 await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
 const fixtureBase=`http://127.0.0.1:${fixture.address().port}`;
-const launch=profile=>spawn(process.env.CHROME_BIN||'/usr/bin/google-chrome-stable',['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--site-per-process','--remote-debugging-port=0',`--user-data-dir=${profile}`],{stdio:'ignore'});
+const launch=profile=>spawn(process.env.CHROME_BIN||'/usr/bin/google-chrome-stable',['--headless=new','--password-store=basic','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--site-per-process','--remote-debugging-port=0',`--user-data-dir=${profile}`],{stdio:'ignore'});
 const targetChrome=launch(join(directory,'target')), viewerChrome=launch(join(directory,'viewer'));
 let handoff,remote,viewer,currentInvite;
 const report={cases:[],timings:[]};

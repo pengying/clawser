@@ -38,7 +38,7 @@ test('isolated picker capabilities expose bounded labels and reject stale or una
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const chrome = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome', [
-    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+    '--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
     '--remote-debugging-port=0', `--user-data-dir=${directory}`,
   ], { stdio: 'ignore' });
   let cdp, browserConnection;

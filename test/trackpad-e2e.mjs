@@ -148,7 +148,7 @@ try {
   const invite = await gateway.createProbe({ ttlSeconds: 300, permission: 'control' });
 
   const phoneProfile = join(dir, 'phone');
-  start(CHROME, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', ...QUIET,
+  start(CHROME, ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', ...QUIET,
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${phoneProfile}`, 'about:blank'], { stdio: 'ignore' });
   const phonePort = await devtoolsPort(phoneProfile);
   const tab = await (await fetch(`http://127.0.0.1:${phonePort}/json/new?about:blank`, { method: 'PUT' })).json();
