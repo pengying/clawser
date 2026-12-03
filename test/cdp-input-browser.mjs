@@ -20,7 +20,7 @@ const fixture = createServer((req,res) => {
 });
 await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
 const fixtureBase=`http://127.0.0.1:${fixture.address().port}`;
-const chrome=spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable',['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--site-per-process','--remote-debugging-port=0',`--user-data-dir=${directory}`],{stdio:'ignore'});
+const chrome=spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable',['--headless=new','--password-store=basic','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--site-per-process','--remote-debugging-port=0',`--user-data-dir=${directory}`],{stdio:'ignore'});
 let remote, connection;
 const evidence={cases:[],timings:[]};
 const evaluate=async expression=>{const result=await remote.send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(result.exceptionDetails) throw new Error('fixture evaluation failed');return result.result.value;};

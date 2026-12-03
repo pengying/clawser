@@ -17,7 +17,7 @@ const fixture = createServer((_req, res) => {
 await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve));
 const fixtureUrl = `http://127.0.0.1:${fixture.address().port}`;
 const launch = (profile) => spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable', [
-  '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+  '--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
   '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const chrome = launch(directory), phoneDirectory = join(directory, 'phone-browser'), phoneChrome = launch(phoneDirectory);

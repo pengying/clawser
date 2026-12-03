@@ -43,7 +43,7 @@ function rfbServer(path) {
 
 async function chrome(t) {
   const profile = await mkdtemp(join(tmpdir(), 'novnc-tabs-'));
-  const child = spawn(chromePath, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+  const child = spawn(chromePath, ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
   const connections = [];
   t.after(async () => {

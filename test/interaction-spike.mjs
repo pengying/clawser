@@ -9,7 +9,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const profile = await mkdtemp(join(tmpdir(), 'handoff-interaction-spike-'));
 const server = createServer((_q, r) => r.end(`<!doctype html><style>body{height:2200px;margin:0}input{position:absolute;left:40px;top:80px;width:300px}#drag{position:absolute;left:40px;top:180px;width:70px;height:70px;background:green}#drop{position:absolute;left:300px;top:180px;width:100px;height:100px;background:lightblue}</style><input type=range id=range min=0 max=100 value=0><div id=drag draggable=true>drag</div><div id=drop>drop</div><script>drag.ondragstart=e=>e.dataTransfer.setData('text/plain','test');drop.ondragover=e=>e.preventDefault();drop.ondrop=e=>{e.preventDefault();document.body.dataset.dropped='yes'}</script>`));
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const child = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable', ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`], { stdio: 'ignore' });
+const child = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome-stable', ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`], { stdio: 'ignore' });
 let cdp;
 try {
   let port;
