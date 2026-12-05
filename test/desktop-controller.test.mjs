@@ -118,14 +118,14 @@ test('tunnel failure retires the viewer while keeping the persistent browser',as
 });
 
 function countingTransport(ensure=async()=>'https://example.test') {
-  const ports=[],stops=[];
-  return {ports,stops,on(){},ensure:async port=>{ports.push(port);return ensure(port);},stop:async()=>{stops.push(ports.length);},close:async()=>{}};
+  const ports=[],stops=[],checks=[];
+  return {ports,stops,checks,on(){},ensure:async(port,options)=>{ports.push(port);checks.push(options?.verify??'https');return ensure(port);},stop:async()=>{stops.push(ports.length);},close:async()=>{}};
 }
 const settle=(ms=50)=>new Promise(resolve=>setTimeout(resolve,ms));
 
-test('on demand, the default, the controller starts no tunnel until a link is created',async t=>{
+test('on demand, the controller starts no tunnel until a link is created',async t=>{
   const transport=countingTransport();
-  const{controller:c}=await setup(t,{controller:{transport}});
+  const{controller:c}=await setup(t,{controller:{transport,transportMode:'on-demand'}});
   await settle();
   assert.deepEqual(transport.ports,[]);
   assert.equal(c.health().publicTransport,'on-demand');
@@ -135,7 +135,7 @@ test('on demand, the default, the controller starts no tunnel until a link is cr
 
 test('on demand, the tunnel stops an idle period after the last handoff ends, and a link inside it cancels the stop',async t=>{
   const transport=countingTransport();
-  const{controller:c}=await setup(t,{controller:{transport,transportIdleMs:150}});
+  const{controller:c}=await setup(t,{controller:{transport,transportMode:'on-demand',transportIdleMs:150}});
   const first=await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
   await settle(200);
   assert.deepEqual(transport.stops,[],'never while a handoff is open');
@@ -152,7 +152,7 @@ test('on demand, the tunnel stops an idle period after the last handoff ends, an
 
 test('a link that fails to start still lets an on-demand tunnel stop when idle',async t=>{
   const transport=countingTransport();
-  const{controller:c}=await setup(t,{controller:{transport,transportIdleMs:50},runtime:{startViewer:async()=>{throw new Error('no viewer');}}});
+  const{controller:c}=await setup(t,{controller:{transport,transportMode:'on-demand',transportIdleMs:50},runtime:{startViewer:async()=>{throw new Error('no viewer');}}});
   await assert.rejects(c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30}));
   await settle(150);
   assert.deepEqual(transport.stops,[1]);
@@ -161,7 +161,7 @@ test('a link that fails to start still lets an on-demand tunnel stop when idle',
 test('on demand, a dropped tunnel comes back during a handoff or its idle grace, never afterwards',async t=>{
   const {EventEmitter}=await import('node:events');const transport=Object.assign(new EventEmitter(),countingTransport());
   delete transport.on;
-  const{controller:c}=await setup(t,{controller:{transport,transportRewarmMs:0,transportIdleMs:200}});
+  const{controller:c}=await setup(t,{controller:{transport,transportMode:'on-demand',transportRewarmMs:0,transportIdleMs:200}});
   await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
   transport.emit('failure',new Error('owned tunnel exited'));
   for(let n=0;n<40&&transport.ports.length<2;n++)await settle(10);
@@ -176,7 +176,7 @@ test('on demand, a dropped tunnel comes back during a handoff or its idle grace,
 test('after an outage, the tunnel comes back for the idle grace even when ending the handoff is slow',async t=>{
   const {EventEmitter}=await import('node:events');const transport=Object.assign(new EventEmitter(),countingTransport());
   delete transport.on;
-  const{controller:c}=await setup(t,{controller:{transport,transportRewarmMs:150,transportIdleMs:2000}});
+  const{controller:c}=await setup(t,{controller:{transport,transportMode:'on-demand',transportRewarmMs:150,transportIdleMs:2000}});
   await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
   // Each journal write takes 100 ms, so a rewarm timer set at the outage fires after the lease ended, before its grace.
   const persist=c.persist.bind(c);c.persist=async()=>{await settle(100);return persist();};
@@ -186,11 +186,12 @@ test('after an outage, the tunnel comes back for the idle grace even when ending
   assert.ok(c.transportIdleTimer,'the idle grace is running');
 });
 
-test('with transportMode always, the controller starts the public tunnel when it starts and never stops it',async t=>{
+test('always, the default, starts the public tunnel with the controller, warmed without opening the viewer, and never stops it',async t=>{
   const transport=countingTransport();
-  const{controller:c}=await setup(t,{controller:{transport,transportMode:'always',transportIdleMs:0}});
+  const{controller:c}=await setup(t,{controller:{transport,transportIdleMs:0}});
   await settle();
   assert.deepEqual(transport.ports,[new URL(c.gateway.localUrl).port*1]);
+  assert.deepEqual(transport.checks,['dns'],'no link yet, so the closed viewer is not asked for its asset');
   assert.equal(c.health().publicTransport,'always-on');
   const lease=await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
   await c.request('revoke',{owner,id:lease.id});
@@ -898,4 +899,50 @@ test('the observed window is maximized again once control ends, never after a wa
     assert.equal(status.resumeAllowed,true,'a failed maximize leaves the handback alone');
   }
   assert.deepEqual(calls.map(([runtime,targetId])=>[runtime===c.runtime,targetId]),[[true,'tab-7'],[true,'tab-7']]);
+});
+
+test('the viewer gateway is closed at start and while idle, and opens for a link from its creation on',async t=>{
+  const seen=[];
+  const transport=countingTransport();
+  const{controller:c}=await setup(t,{controller:{transport,endedGraceMs:0}});
+  await settle();
+  assert.equal(c.gateway.gateOpen(),false,'closed with the tunnel warm and no link');
+  const ensure=transport.ensure;transport.ensure=async(port,options)=>{seen.push(c.gateway.gateOpen());return ensure(port,options);};
+  const lease=await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
+  assert.deepEqual(seen,[true],'open before the create checks the tunnel');
+  assert.equal(c.gateway.gateOpen(),true,'open while the link is unopened');
+  await c.request('revoke',{owner,id:lease.id});
+  assert.equal(c.gateway.gateOpen(),false,'closed once the handoff ended');
+});
+
+test('a create that fails leaves the viewer gateway closed',async t=>{
+  const{controller:c}=await setup(t,{controller:{endedGraceMs:0},runtime:{startViewer:async()=>{throw new Error('no viewer');}}});
+  await assert.rejects(c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30}));
+  assert.equal(c.gateway.gateOpen(),false);
+});
+
+test('a create that fails after the viewer started leaves the gateway closed, with no grace for a link nobody got',async t=>{
+  const{controller:c}=await setup(t);
+  c.supervisor.register=async()=>{throw new Error('register failed');};
+  await assert.rejects(c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30}));
+  assert.equal([...c.gateway.sessions.values()][0]?.mode,'ended');
+  assert.equal(c.gateway.gateOpen(),false);
+});
+
+test('two creates racing past the save of a pruned lease: one link, owned by the caller who got it',async t=>{
+  let slow=false;
+  const transport={on(){},ensure:async()=>{if(slow)await new Promise(resolve=>setTimeout(resolve,100));return 'https://example.test';},close:async()=>{}};
+  const{controller:c}=await setup(t,{controller:{transport,endedGraceMs:0}});
+  const first=await c.request('create',{owner,profile:'human',permission:'watch',ttlSeconds:30});
+  await c.request('revoke',{owner,id:first.id});
+  await c.request('acknowledgeCompletion',{owner,id:first.id}).catch(()=>{});
+  if(c.ledger.leases[first.id])c.ledger.leases[first.id].acknowledgedAt=0;
+  slow=true;
+  const other=JSON.stringify(['agent:main:main','other']);
+  const results=await Promise.allSettled([c.request('create',{owner,profile:'human',permission:'control',ttlSeconds:30}),c.request('create',{owner:other,profile:'human',permission:'watch',ttlSeconds:30})]);
+  const made=results.filter(r=>r.status==='fulfilled');
+  assert.equal(made.length,1,'one create wins');
+  assert.match(results.find(r=>r.status==='rejected').reason.message,/already active/);
+  const winner=results[0].status==='fulfilled'?owner:other;
+  assert.equal(c.ledger.leases[made[0].value.id].owner,winner);
 });

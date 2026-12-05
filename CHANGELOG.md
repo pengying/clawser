@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- The noVNC tunnel stays up again, so a link no longer waits for Cloudflare to start one, and Cloudflare no longer refuses a new quick tunnel with 429 after a quiet spell. The viewer behind it is closed instead: while no link is open or being created, the controller's viewer port drops every connection unanswered, before it reads the request, so the tunnel address leads nowhere. Creating a link opens it; the handoff ending (done, expired, abandoned, revoked or a tunnel outage) closes it again and drops any connection still attached, including the viewer's stream. For 20 seconds after a handoff ends its page can still learn that it ended, instead of retrying as if the network had dropped. The tunnel is checked through DNS only when it warms; a create checks it over HTTPS while the viewer is open for that link, once per tunnel. `--tunnel always` is now the default. Since 1.1 saved only settings that differed from its on-demand default, every 1.1 host switches to it on upgrade, including one that passed `--tunnel on-demand` explicitly, as soon as the controller restarts. To keep the tunnel itself stopping when idle, run `openclaw clawser setup --yes --tunnel on-demand`; the viewer is closed when idle in that mode too. A `--tunnel-idle-minutes` setting now applies only to on-demand, and setup says so.
+- Two links created at the same moment, while an old finished one was being cleared from the ledger, could both get past the one-link check, and the second caller's link was recorded under the first caller. The second now fails with `A browser invitation is already active`.
+
 ## 1.1.2
 
 - Creating a link no longer fails when Cloudflare refuses to start a quick tunnel. Cloudflare limits how often anonymous quick tunnels can be created and answers 429 when it refuses one, and since the tunnel became on-demand in 1.1.0 the first link after each idle spell creates a new one. The start is now tried again after 5, 10 and 20 seconds, within the existing startup limit. When it still fails, the error says why, for example `provision: HTTP_429` or `process: EXIT_1`, instead of `connection: UNAVAILABLE`.

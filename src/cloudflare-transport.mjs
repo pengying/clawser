@@ -80,18 +80,49 @@ export class CloudflareTransport extends EventEmitter {
     const path = join(this.stateDir, PID_NAME);
     try { const { pid } = JSON.parse(await readFile(path, 'utf8')); if (pids.has(pid) && !await this.ownCloudflared(pid)) await rm(path, { force: true }); } catch {}
   }
-  async ensure(port) {
+  // verify: 'https' (default) also fetches the readiness asset through the public hostname; 'dns' stops once the
+  // tunnel is registered and its hostname resolves. A gateway that stays closed while no link is open cannot answer
+  // the asset, so a tunnel warmed without a link uses 'dns'. An 'https' caller of a tunnel that so far passed only
+  // the DNS check, warm or still warming, waits for the asset to answer once before it gets the address.
+  async ensure(port, { verify = 'https' } = {}) {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid private viewer port');
+    if (!['https', 'dns'].includes(verify)) throw new Error('Invalid public transport readiness check');
     if (this.closed) throw new Error('Cloudflare transport is closed');
     if (this.port && this.port !== port) throw new Error('Cloudflare target cannot change');
     this.port = port;
-    if (this.origin && this.child?.exitCode === null && this.child?.signalCode === null) return this.origin;
-    if (this.opening) return this.opening;
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null) throw new Error('Previous public transport has not exited');
-    const work = this.open(); this.opening = work;
-    try { return await work; } finally { if (this.opening === work) this.opening = undefined; }
+    let origin;
+    if (this.origin && this.child?.exitCode === null && this.child?.signalCode === null) origin = this.origin;
+    else if (this.opening) origin = await this.opening;
+    else {
+      if (this.child && this.child.exitCode === null && this.child.signalCode === null) throw new Error('Previous public transport has not exited');
+      const work = this.open(verify); this.opening = work;
+      try { origin = await work; } finally { if (this.opening === work) this.opening = undefined; }
+    }
+    if (verify === 'https' && this.verified !== origin) await this.confirm(origin);
+    return origin;
   }
-  async open() {
+  // One HTTPS check per tunnel at a time, shared by every caller waiting for it.
+  confirm(origin) {
+    if (this.confirming?.origin === origin) return this.confirming.work;
+    const work = this.reach(origin).finally(() => { if (this.confirming?.work === work) this.confirming = undefined; });
+    this.confirming = { origin, work };
+    return work;
+  }
+  async reach(origin) {
+    const stops = this.stops, child = this.child, deadline = Date.now() + this.startupTimeoutMs;
+    const current = () => !this.closed && this.stops === stops && this.child === child && this.origin === origin && child?.exitCode === null && child?.signalCode === null;
+    let lastCode = 'HTTP_NOT_READY';
+    while (current() && Date.now() < deadline) {
+      try {
+        if (await this.probe(origin, AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - Date.now())))) && current()) { this.verified = origin; return; }
+        lastCode = 'HTTP_NOT_READY';
+      } catch (error) { lastCode = safeErrorCode(error, 'REQUEST_FAILED'); }
+      await delay(Math.max(0, Math.min(250, deadline - Date.now())));
+    }
+    if (!current()) throw startupError('closed', 'ABORTED');
+    throw startupError('https', lastCode);
+  }
+  async open(verify = 'https') {
     // A stop() during these awaits must also prevent the spawn.
     const stops = this.stops, halted = () => {
       if (this.closed) throw new Error('Cloudflare transport is closed');
@@ -110,7 +141,7 @@ export class CloudflareTransport extends EventEmitter {
     // ends it at once.
     const deadline = Date.now() + this.startupTimeoutMs;
     for (let attempt = 0; ; attempt++) {
-      try { return await this.attempt(config, deadline); } catch (error) {
+      try { return await this.attempt(config, deadline, verify); } catch (error) {
         const wait = this.retryDelaysMs[attempt];
         if (!error.retryable || wait === undefined || Date.now() + wait + this.minAttemptMs >= deadline) throw error;
         halted();
@@ -121,7 +152,7 @@ export class CloudflareTransport extends EventEmitter {
       }
     }
   }
-  async attempt(config, deadline) {
+  async attempt(config, deadline, verify = 'https') {
     const child = this.child = this.spawnImpl(this.binaryPath, ['tunnel', '--config', config, '--no-autoupdate', '--metrics', '127.0.0.1:0', '--url', 'http://127.0.0.1:' + this.port], { stdio: ['ignore', 'pipe', 'pipe'] });
     // Recorded at once, so a parent that dies during the minute-long startup still leaves a pid to reap.
     const recorded = Number.isSafeInteger(child.pid) ? writeFile(join(this.stateDir, PID_NAME), JSON.stringify({ pid: child.pid, startedAt: Date.now() }) + '\n', { mode: 0o600 }).catch(() => {}) : Promise.resolve();
@@ -157,7 +188,8 @@ export class CloudflareTransport extends EventEmitter {
             try {
               const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - Date.now())))]);
               if (!dnsReady) dnsReady = await this.dnsProbe(origin, signal);
-              if (dnsReady) {
+              if (dnsReady && verify === 'dns') reachable = true;
+              else if (dnsReady) {
                 stage = 'https'; lastCode = 'HTTP_NOT_READY';
                 reachable = await this.probe(origin, signal);
               }
@@ -171,7 +203,7 @@ export class CloudflareTransport extends EventEmitter {
           stage = 'receipt'; lastCode = 'WRITE_FAILED';
           await writeFile(join(this.stateDir, RECEIPT_NAME), JSON.stringify({ pid: child.pid, origin, port: this.port, startedAt: Date.now() }) + '\n', { mode: 0o600 });
           if (this.closed || child.exitCode !== null || child.signalCode !== null) { stage = 'process'; lastCode = processCode(child); throw startupError(stage, lastCode); }
-          this.origin = origin; resolve(origin);
+          this.origin = origin; if (verify === 'https') this.verified = origin; resolve(origin);
         } catch (error) { reject(startupError(stage, safeErrorCode(error, lastCode))); }
       };
       child.stdout?.on('data', consume); child.stderr?.on('data', consume);

@@ -25,7 +25,7 @@ export function registerClawserCli(api, dependencies = {}) {
         .option('--yes', "Go ahead when setup has to close the agent's browser")
         .option('--migrate-cookies', "Copy logins into the agent's browser")
         .option('--no-migrate-cookies', 'Do not copy logins into the agent browser')
-        .option('--tunnel <mode>', 'noVNC public tunnel: on-demand (default) or always')
+        .option('--tunnel <mode>', 'noVNC public tunnel: always (default; the viewer answers only while a link is open) or on-demand')
         .option('--tunnel-idle-minutes <minutes>', 'Minutes an on-demand tunnel stays up after the last handoff (default 10)')
         .option('--viewer-idle-minutes <minutes>', 'Minutes a handoff may have no viewer open before it ends (default 10)');
       command.action(async options => {

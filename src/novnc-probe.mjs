@@ -10,6 +10,9 @@ const PREFIX = '/probe/novnc/';
 const PUBLIC = new URL('../public/', import.meta.url);
 const MAX_BODY = 4096;
 const MAX_BUFFERED = 1024 * 1024;
+// Handoffs ended this way get no grace after they end: their link never reached anyone (the controller withdrew it
+// before handing it out), the tunnel it named is gone, or the gateway itself is shutting down.
+const NO_VIEWER_GRACE = new Set(['creation_cancelled', 'plugin_stop', 'tunnel_outage', 'gateway_shutdown']);
 const token = () => randomBytes(32).toString('base64url');
 const digest = (value) => createHash('sha256').update(String(value)).digest();
 const matches = (value, expected) => {
@@ -140,7 +143,7 @@ export class NoVncProbeGateway {
   sessions = new Map();
   creations = new Set();
   upgradeSockets = new Set();
-  constructor({ supervisor, publicBaseUrl, allowLanHttp = false, noVncAssetsDir, upstreamConnect = defaultUpstreamConnect, now = Date.now, monotonicNow = () => performance.now(), promotionMs = 10_000, heartbeatMs = 10_000, upstreamConnectMs = 5_000, maxProbes = 8, prefix = PREFIX, completionDisposition, capabilities = {}, onEnded, closeGraceMs = 2000, abandonMs = 600_000, endedRetentionMs = 600_000 } = {}) {
+  constructor({ supervisor, publicBaseUrl, allowLanHttp = false, noVncAssetsDir, upstreamConnect = defaultUpstreamConnect, now = Date.now, monotonicNow = () => performance.now(), promotionMs = 10_000, heartbeatMs = 10_000, upstreamConnectMs = 5_000, maxProbes = 8, prefix = PREFIX, completionDisposition, capabilities = {}, onEnded, closeGraceMs = 2000, abandonMs = 600_000, endedRetentionMs = 600_000, closedWhenIdle = false, openWhile, endedGraceMs = 20_000 } = {}) {
     for (const method of ['create', 'read', 'register', 'destroy', 'verifyExited']) {
       if (typeof supervisor?.[method] !== 'function') throw new Error(`Probe supervisor requires ${method}()`);
     }
@@ -171,17 +174,80 @@ export class NoVncProbeGateway {
     this.abandonMs = abandonMs;
     if (!Number.isInteger(endedRetentionMs) || endedRetentionMs < 0) throw new Error('Invalid ended session retention');
     this.endedRetentionMs = endedRetentionMs;
+    if (!Number.isInteger(endedGraceMs) || endedGraceMs < 0 || endedGraceMs > 120_000) throw new Error('Invalid ended viewer grace');
+    if (openWhile !== undefined && typeof openWhile !== 'function') throw new Error('Invalid gateway open condition');
+    this.closedWhenIdle = closedWhenIdle === true;
+    this.openWhile = openWhile;
+    this.endedGraceMs = endedGraceMs;
     this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_BUFFERED });
-    this.server = createServer((req, res) => { void this.handle(req, res); });
+    // Every open connection, with how many of its requests are still being answered.
+    this.connections = new Map();
+    const admit = (req, res) => {
+      // A request on a connection that outlived the handoff (keep-alive) is never read.
+      if (!this.gateOpen()) { req.socket.destroy(); return false; }
+      const socket = req.socket;
+      if (this.connections.has(socket)) this.connections.set(socket, this.connections.get(socket) + 1);
+      res.once('close', () => {
+        if (this.connections.has(socket)) this.connections.set(socket, Math.max(0, this.connections.get(socket) - 1));
+        if (!this.gateOpen()) socket.destroy();
+      });
+      return true;
+    };
+    this.server = createServer((req, res) => { if (admit(req, res)) void this.handle(req, res); });
+    // While idle the gateway is closed: a connection is dropped before any byte of it is parsed. The tunnel can then
+    // stay up between handoffs without exposing the viewer, its assets or its parsers to the internet.
+    this.server.on('connection', socket => {
+      if (!this.gateOpen()) { socket.destroy(); return; }
+      this.connections.set(socket, 0);
+      socket.once('close', () => this.connections.delete(socket));
+    });
+    // Node answers these itself, before any request handler runs; closed, the connection is dropped instead.
+    this.server.on('checkContinue', (req, res) => { if (admit(req, res)) { res.writeContinue(); void this.handle(req, res); } });
+    this.server.on('checkExpectation', (req, res) => { if (admit(req, res)) res.writeHead(417, { Connection: 'close' }).end(); });
+    this.server.on('clientError', (error, socket) => {
+      if (!this.gateOpen() || error.code === 'ECONNRESET' || !socket.writable) { socket.destroy(); return; }
+      const status = error.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : error.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? '408 Request Timeout' : '400 Bad Request';
+      socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\n\r\n');
+    });
     this.server.headersTimeout = 10_000;
     this.server.requestTimeout = 15_000;
     this.server.maxConnections = 64;
     this.server.on('upgrade', (req, socket, head) => {
+      if (!this.gateOpen()) { socket.destroy(); return; }
       // An upgraded socket leaves the HTTP server's own connection list, so close() tracks it here.
       this.upgradeSockets.add(socket);
       socket.once('close', () => this.upgradeSockets.delete(socket));
       void this.upgrade(req, socket, head);
     });
+  }
+
+  // Open while a link is being created (openWhile), while any handoff has not ended, and for endedGraceMs after the
+  // last one ended, so its viewer can still learn that it ended instead of retrying. The grace is measured on the
+  // monotonic clock, and only a handoff whose link may have reached someone gets it (see NO_VIEWER_GRACE). A handoff
+  // whose cleanup failed keeps it closed: that needs the operator, not the viewer. Derived afresh on every use; any
+  // doubt closes it.
+  gateOpen() {
+    if (!this.closedWhenIdle) return true;
+    if (this.closed) return false;
+    try {
+      if (this.openWhile?.() === true || this.creations.size) return true;
+      const now = this.monotonicNow();
+      for (const session of this.sessions.values()) {
+        if (!['ended', 'cleanup_failed'].includes(session.mode)) return true;
+        if (session.mode === 'ended' && Number.isFinite(session.graceUntil) && now < session.graceUntil) return true;
+      }
+    } catch { return false; }
+    return false;
+  }
+
+  // Once closed, connections still open from the handoff go too: idle keep-alive ones, ones that have not sent a
+  // whole request yet, and every upgraded stream. A request already in flight finishes, and its connection is
+  // dropped when its response is done.
+  enforceGate() {
+    if (this.gateOpen()) return;
+    for (const [socket, answering] of this.connections) if (answering === 0) socket.destroy();
+    for (const ws of this.wss.clients) ws.terminate();
+    for (const socket of this.upgradeSockets) socket.destroy();
   }
 
   async start({ port = 19400, host = '127.0.0.1' } = {}) {
@@ -235,7 +301,9 @@ export class NoVncProbeGateway {
     session.creation = creation;
     this.creations.add(creation);
     try {
-      return await creation;
+      const link = await creation;
+      session.published = true;
+      return link;
     } finally {
       session.creationDone = true;
       this.creations.delete(creation);
@@ -708,11 +776,14 @@ export class NoVncProbeGateway {
       try { await this.onEnded?.(session, { ...this.status(session.id), mode }); }
       catch { verified = false; }
       session.mode = verified ? 'ended' : 'cleanup_failed';
-      if (verified) session.endedAt = this.now();
+      if (verified) {
+        session.endedAt = this.now();
+        if (session.published && !NO_VIEWER_GRACE.has(session.reason)) session.graceUntil = this.monotonicNow() + this.endedGraceMs;
+      }
     })();
     session.cleanupInFlight = attempt;
     try { await attempt; }
-    finally { if (session.cleanupInFlight === attempt) session.cleanupInFlight = undefined; }
+    finally { if (session.cleanupInFlight === attempt) session.cleanupInFlight = undefined; this.enforceGate(); }
   }
 
   async retryCleanup(id) {
@@ -734,6 +805,7 @@ export class NoVncProbeGateway {
   }
 
   async sweep() {
+    this.enforceGate();
     const work = [], now = this.now();
     for (const session of this.sessions.values()) {
       // An ended session answers a late Done or page load with "ended" for a while, then goes. A cleanup_failed one stays retryable.

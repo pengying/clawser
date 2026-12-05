@@ -91,12 +91,10 @@ and paste between your clipboard and the agent's browser.
   mail app for a code. Once no viewer has been open for ten minutes, for
   example after you close the tab or your phone sleeps, the handoff ends and
   the agent hears about it.
-- **The first link can take up to a minute** while the secure tunnel comes up.
-  The tunnel runs only while you need it: a link starts it, and it stops ten
-  minutes after the last handoff ends, so the viewer isn't reachable from the
-  internet the rest of the time. Links within those ten minutes are quick. See
-  `--tunnel` in [the install guide](docs/install.md#setup-options) to change
-  that.
+- **The viewer answers only while a link is open.** The secure tunnel stays
+  up so links are quick, but with no link open or being created nothing behind
+  it answers. See `--tunnel` in [the install guide](docs/install.md#setup-options)
+  to stop the tunnel itself when idle.
 - **You do the step yourself.** Clawser never solves CAPTCHAs, types passwords
   you haven't given, or promises a site will accept the result.
 - **Use a machine you don't share.** Other accounts on the same machine can

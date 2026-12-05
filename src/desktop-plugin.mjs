@@ -66,7 +66,7 @@ function warnIgnoredDesktopSettings(api) {
   const seen = globalThis[ignoredSymbol] ??= new Set(), key = names.join(',');
   if (seen.has(key)) return;
   seen.add(key);
-  api.logger?.warn?.('Browser Handoff desktop mode ignores plugin settings ' + names.join(', ') + ': the noVNC controller serves the viewer on its own port with its own on-demand tunnel. Remove them, or set desktop.enabled=false for the CDP viewer.');
+  api.logger?.warn?.('Browser Handoff desktop mode ignores plugin settings ' + names.join(', ') + ': the noVNC controller serves the viewer on its own port with its own tunnel. Remove them, or set desktop.enabled=false for the CDP viewer.');
 }
 // Sessions that ended suppress the completions of handoffs they owned. A handoff lives at most 30 minutes plus
 // its retirement, so an hour covers it; entries then expire, and at most CANCELED_LIMIT are kept.
@@ -275,7 +275,7 @@ export function registerDesktopPlugin(api, { desktopRpcFactory = defaultRpcFacto
         validateIdentity(identity); assertCurrent();
         // An upgrade that skipped setup keeps openbox's old menus, and the running controller keeps its old code too.
         void readWindowManager(receiptForSocket(config.socketPath)).then(state => { if (state === 'stale') api.logger?.warn?.('Browser Handoff: ' + STALE_WINDOW_MANAGER); }, () => {});
-        // The controller knows whether its tunnel runs on demand (the default) or always.
+        // The controller knows whether its tunnel runs always (the default) or on demand.
         setPublicTransport?.(identity.publicTransport === 'always-on' ? 'always-on' : 'on-demand');
         running = true;
         publication = { key: liveInstanceKey(api, binding.current().binding.cdpUrl), factory: toolFactory };
