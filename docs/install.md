@@ -250,7 +250,7 @@ openclaw clawser doctor --help
 | `--port PORT` | `19420` | Loopback controller and viewer port |
 | `--cdp` | Off | Use the one-tab CDP viewer on an existing browser |
 | `--novnc` | Default | Use the private virtual screen |
-| `--tunnel on-demand\|always` | `on-demand` | noVNC only. `on-demand` starts the public tunnel with a link and stops it after the idle period. `always` keeps it up while the controller runs, so every link is quick, but the viewer is reachable from the internet all the time |
+| `--tunnel always\|on-demand` | `always` | noVNC only. `always` keeps the public tunnel up while the controller runs, so every link is quick. `on-demand` starts it with a link and stops it after the idle period, so the first link after a quiet spell waits up to a minute. Either way the viewer answers only while a link is open |
 | `--tunnel-idle-minutes N` | `10` | noVNC only. How long an on-demand tunnel stays up after the last handoff ends, from 0 to 1440 |
 | `--viewer-idle-minutes N` | `10` | noVNC only. A handoff someone has opened ends, with reason `abandoned`, once no viewer has been attached for this long, from 1 to 30. A reload or a short network drop within it keeps the handoff |
 
@@ -268,16 +268,22 @@ controller.
 ### The public tunnel
 
 On a noVNC install the controller runs its own Cloudflare quick tunnel, the
-only way the phone reaches the viewer. By default it is on demand: creating a
-link starts it and waits until it answers, which can take up to a minute on a
-cold start. Once the last handoff ends, the tunnel stays up for the idle period
-(10 minutes by default), so a second link soon after is quick, and then
-cloudflared stops. If the tunnel drops, the controller starts it again only
-while a handoff is open or during that idle period. Each start gets a new
-address, and each link carries the current one. `--tunnel always` restores the
-1.0.0 behaviour of starting the tunnel with the controller and restarting it
-whenever it drops. Doctor and setup report the mode as public transport
-`on-demand` or `always-on`.
+only way the phone reaches the viewer. By default it starts with the controller
+and is restarted whenever it drops, so a link never waits for it. The viewer
+behind it is closed whenever no link is open or being created: the viewer port
+drops every connection unanswered, and the end of the last handoff closes the
+connections still attached, after a 20-second grace in which its page learns
+that it ended. The tunnel address therefore leads nowhere between handoffs.
+
+`--tunnel on-demand` also stops the tunnel itself: creating a link starts it and
+waits until it answers, which can take up to a minute on a cold start. Once the
+last handoff ends, the tunnel stays up for the idle period (10 minutes by
+default), so a second link soon after is quick, and then cloudflared stops. If
+the tunnel drops, the controller starts it again only while a handoff is open
+or during that idle period. Cloudflare limits how often anonymous quick tunnels
+can be created, so frequent cold starts can be refused for a while. Each start
+gets a new address, and each link carries the current one. Doctor and setup
+report the mode as public transport `always-on` or `on-demand`.
 
 ### Plugin settings the noVNC desktop ignores
 
@@ -303,7 +309,7 @@ reload command alone does not prove activation. `doctor` reports the activation
 phase, selected browser identity and public transport state. `active` with public
 transport `warming` means the local service is ready while Cloudflare finishes
 starting; creating a link waits for public readiness. On a noVNC install the
-public transport reads `on-demand` (the default) or `always-on`; see [The
+public transport reads `always-on` (the default) or `on-demand`; see [The
 public tunnel](#the-public-tunnel). A terminal activation failure
 requires correcting the reported problem and reloading the plugin.
 
@@ -668,9 +674,11 @@ own setup receipt and is not an adoption tool for manual installations.
   setup as root.
 - **Port, configuration or ownership conflict:** compare options and receipts.
   Preserve resources and choose a separate state directory for a new installation.
-- **Tunnel not ready:** check DNS/outbound HTTPS. On demand, the controller
-  starts the tunnel when a link is created, and a cold start allows up to 90
-  seconds; with `--tunnel always` it starts with the controller. Never expose CDP/VNC or the Gateway as a replacement endpoint.
+- **Tunnel not ready:** check DNS/outbound HTTPS. By default the tunnel starts
+  with the controller; with `--tunnel on-demand` the controller starts it when
+  a link is created, and a cold start allows up to 90 seconds. A request to the
+  tunnel address that gets no answer while no link is open is expected: the
+  viewer is closed then. Never expose CDP/VNC or the Gateway as a replacement endpoint.
 - **Recovery required or uncertain input:** keep automation paused. Inspect the
   original browser/controller and follow the reported recovery guidance. Do not
   retry/replay input, edit or delete ledgers, bypass the gate or treat another

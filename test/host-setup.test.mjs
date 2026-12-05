@@ -433,10 +433,10 @@ test('a file already matching the plan with no receipt digest is current and the
   assert.equal((await x.receipt()).units[x.names.browser], digest(await fs.readFile(join(x.unitDir, x.names.browser))));
 });
 
-test('the tunnel defaults to on demand and writes no tunnel settings', async t => {
+test('the tunnel defaults to always on, with the viewer closed while idle, and writes no tunnel settings', async t => {
   const x = await harness(t);
   const plan = await x.plan();
-  assert.ok(describeHost(plan).includes('Public tunnel: on demand, stops 10 minutes after the last handoff'));
+  assert.ok(describeHost(plan).includes('Public tunnel: always on; the viewer answers only while a link is open'));
   await applyHost(plan, x.o, x.d, h);
   assert.deepEqual(JSON.parse(await fs.readFile(x.p.config, 'utf8')).transport, { binaryPath: x.p.binary, startupTimeoutMs: 90_000 });
   assert.equal((await x.receipt()).settings, undefined);
@@ -445,24 +445,32 @@ test('the tunnel defaults to on demand and writes no tunnel settings', async t =
 test('tunnel flags reach controller.json and the receipt, survive a plain rerun and go back to the defaults', async t => {
   const x = await harness(t);
   await x.install();
-  Object.assign(x.o, { tunnel: 'always', tunnelIdleMinutes: 30, viewerIdleMinutes: 5 });
+  Object.assign(x.o, { tunnel: 'on-demand', tunnelIdleMinutes: 30, viewerIdleMinutes: 5 });
   let plan = await x.plan();
-  assert.ok(describeHost(plan).includes('Public tunnel: always on'));
+  assert.ok(describeHost(plan).includes('Public tunnel: on demand, stops 30 minutes after the last handoff'));
   assert.deepEqual([plan.writes.map(item => item.path), plan.restart], [[x.p.config], [x.names.controller]]);
   await applyHost(plan, x.o, x.d, h);
   const written = JSON.parse(await fs.readFile(x.p.config, 'utf8'));
-  assert.deepEqual(written.transport, { binaryPath: x.p.binary, startupTimeoutMs: 90_000, mode: 'always', idleMs: 1_800_000 });
+  assert.deepEqual(written.transport, { binaryPath: x.p.binary, startupTimeoutMs: 90_000, mode: 'on-demand', idleMs: 1_800_000 });
   assert.deepEqual(written.viewer, { idleMs: 300_000 });
-  assert.deepEqual((await x.receipt()).settings, { tunnel: 'always', tunnelIdleMinutes: 30, viewerIdleMinutes: 5 });
+  assert.deepEqual((await x.receipt()).settings, { tunnel: 'on-demand', tunnelIdleMinutes: 30, viewerIdleMinutes: 5 });
   delete x.o.tunnel; delete x.o.tunnelIdleMinutes; delete x.o.viewerIdleMinutes;
   plan = await x.plan();
   assert.deepEqual([plan.writes, plan.restart], [[], []], 'a rerun without the flags keeps them');
-  Object.assign(x.o, { tunnel: 'on-demand', tunnelIdleMinutes: 10, viewerIdleMinutes: 10 });
+  Object.assign(x.o, { tunnel: 'always', tunnelIdleMinutes: 10, viewerIdleMinutes: 10 });
   plan = await x.plan();
   await applyHost(plan, x.o, x.d, h);
   assert.deepEqual(JSON.parse(await fs.readFile(x.p.config, 'utf8')).transport, { binaryPath: x.p.binary, startupTimeoutMs: 90_000 });
   assert.equal(JSON.parse(await fs.readFile(x.p.config, 'utf8')).viewer, undefined);
   assert.equal((await x.receipt()).settings, undefined);
+});
+
+// A 1.1 host that set only an idle period relied on the on-demand default; now the tunnel is always on.
+test('an idle period with the tunnel always on says it applies only on demand', async t => {
+  const x = await harness(t);
+  x.o.tunnelIdleMinutes = 30;
+  const plan = await x.plan();
+  assert.ok(describeHost(plan).includes('Public tunnel: always on; the viewer answers only while a link is open (--tunnel-idle-minutes 30 applies only with --tunnel on-demand)'));
 });
 
 // Before the lockdown, rc.xml kept openbox's menus and commands, and no menu.xml of Clawser's own existed.

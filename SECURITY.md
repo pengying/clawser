@@ -50,7 +50,11 @@ configuration change does not turn an already performed website action back.
 
 The Cloudflare HTTPS tunnel serves the authenticated viewer only. Its public URL
 is not itself an authorization boundary; Cloudflare is part of the transport
-trust boundary. Never expose the Gateway, CDP, raw VNC or controller socket through
+trust boundary. On a noVNC install the tunnel stays up by default, but the
+viewer behind it is closed while no link is open or being created: it drops
+every connection unanswered before reading a request, and closes connections
+still attached when the last handoff ends, 20 seconds later at most. Any doubt
+about whether a link is open counts as closed. Never expose the Gateway, CDP, raw VNC or controller socket through
 the viewer origin.
 
 ## Host boundaries

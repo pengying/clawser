@@ -123,7 +123,7 @@ export class DesktopController {
   createGeneration=0;
   writes=Promise.resolve();
   runtimeQueue=Promise.resolve();
-  constructor({stateDir,profile,runtime,transport,port=19420,socketPath,noVncAssetsDir,supervisorHeartbeatMs=5000,supervisorWaitMs=45_000,processInfo=readProcessInfo,windowManager,transportRewarmMs=5000,transportMode='on-demand',transportIdleMs=600_000,leaseRetentionMs=7*86_400_000,acknowledgedRetentionMs=3_600_000,observe=observeDesktop,activateTarget=activateDesktopTarget,maximize,readFocus=readBrowserFocus,gatewayFactory=options=>new NoVncProbeGateway(options),...gatewayOptions}={}) {
+  constructor({stateDir,profile,runtime,transport,port=19420,socketPath,noVncAssetsDir,supervisorHeartbeatMs=5000,supervisorWaitMs=45_000,processInfo=readProcessInfo,windowManager,transportRewarmMs=5000,transportMode='always',transportIdleMs=600_000,leaseRetentionMs=7*86_400_000,acknowledgedRetentionMs=3_600_000,observe=observeDesktop,activateTarget=activateDesktopTarget,maximize,readFocus=readBrowserFocus,gatewayFactory=options=>new NoVncProbeGateway(options),...gatewayOptions}={}) {
     if(!stateDir||!profile||!runtime||!transport)throw new Error('Desktop controller requires stateDir, profile, runtime and transport');
     if(!Number.isInteger(supervisorHeartbeatMs)||supervisorHeartbeatMs<1||supervisorHeartbeatMs>5000)throw new Error('Invalid supervisor heartbeat interval');
     if(!Number.isInteger(transportRewarmMs)||transportRewarmMs<0||transportRewarmMs>600_000)throw new Error('Invalid tunnel restart delay');
@@ -137,7 +137,9 @@ export class DesktopController {
     // set at once could fire after a lease ended but before its grace began, and leave the tunnel down.
     this.transport.on?.('failure',()=>{void this.transportFailed().finally(()=>this.scheduleTransportWarm());});
     this.supervisor={create:params=>this.createActor(params),read:async id=>({state:this.actors.has(id)?'running':'stopped'}),register:params=>this.registration(params.ownedId),promote:params=>this.promote(params),cancelPromotion:id=>this.cancelPromotion(id),demote:params=>this.demote(params),destroy:(id,options)=>this.retire(id,options),verifyExited:async id=>this.ledger.leases[id]?.state==='ended'&&safeCompletion(this.ledger.leases[id]),clipboardRead:id=>this.clipboard(id),clipboardWrite:(id,text)=>this.clipboard(id,text),focusRead:id=>this.focus(id)};
-    this.gateway=gatewayFactory({...gatewayOptions,supervisor:this.supervisor,noVncAssetsDir,prefix:'/browser/',completionDisposition:'retained',capabilities:{clipboard:'utf8'},maxProbes:1,promotionMs:120_000,onEnded:(session,status)=>this.ended(session,status)});
+    // The viewer gateway is closed whenever no link is open or being created (see NoVncProbeGateway.gateOpen), in
+    // every tunnel mode, so a tunnel that stays up between handoffs leads nowhere while idle.
+    this.gateway=gatewayFactory({...gatewayOptions,supervisor:this.supervisor,noVncAssetsDir,prefix:'/browser/',completionDisposition:'retained',capabilities:{clipboard:'utf8'},maxProbes:1,promotionMs:120_000,onEnded:(session,status)=>this.ended(session,status),closedWhenIdle:true,openWhile:()=>!!this.creating});
     this.rpc=new DesktopRpcServer({socketPath:this.socketPath,handler:(method,params,context)=>this.request(method,params,context),onDisconnect:keys=>this.disconnected(keys),onLockLost:()=>{this.poison(true);this.ready=false;void this.gateway.close();}});
   }
   // A poison that the ledger explains (an uncertain call, a recovery_required lease) lifts once that state is
@@ -192,16 +194,19 @@ export class DesktopController {
       await sleep(500);
     }
   }
-  // The tunnel makes the viewer reachable from the internet, so by default it runs only on demand: a link starts
-  // it, and it stops transportIdleMs after the last handoff ends, which keeps back-to-back links quick. A cold
-  // tunnel takes up to a minute. transportMode 'always' starts it with the controller instead (the 1.0.0
-  // behaviour). After a drop it is started again only while it is wanted: always, during a handoff, or in the
-  // idle grace. A failed start is not retried here: the next create starts it and reports the error.
+  // transportMode 'always', the default, starts the tunnel with the controller and keeps it, so links neither wait
+  // for a tunnel nor create one. Cloudflare limits how often quick tunnels can be created, and a cold one takes up to
+  // a minute. The gateway stays closed while no link is open or being created, so the tunnel exposes nothing then.
+  // 'on-demand' also stops the tunnel itself: a link starts it, and it stops transportIdleMs after the last handoff
+  // ends, which keeps back-to-back links quick. After a drop it is started again only while it is wanted: always,
+  // during a handoff, or in the idle grace. A failed start is not retried here: the next create starts it and
+  // reports the error. A warm-up has no link, so the gateway is closed and the tunnel counts as ready once registered
+  // and resolvable; a create opens the gateway and checks the tunnel over HTTPS before handing out a link.
   transportWanted(){return !!this.creating||Object.values(this.ledger.leases).some(row=>!terminal(row));}
   warmTransport(){
     if(!this.ready||this.closePromise||typeof this.transport.ensure!=='function')return;
     if(this.transportMode!=='always'&&!this.transportWanted()&&!this.transportIdleTimer)return;
-    void this.transport.ensure(new URL(this.gateway.localUrl).port*1).catch(()=>{});
+    void this.transport.ensure(new URL(this.gateway.localUrl).port*1,{verify:'dns'}).catch(()=>{});
   }
   scheduleTransportIdle(){
     if(this.transportMode==='always'||this.closePromise||typeof this.transport.stop!=='function'||this.transportWanted())return;
@@ -492,7 +497,8 @@ export class DesktopController {
         if(params.permission==='control'&&this.windowManager){const refusal=controlRefusal(await this.windowManager().catch(()=>'invalid'));if(refusal)throw new Error(refusal);}
         if(this.revocationWork)throw new Error('Browser invitations are stopped during bulk retirement');if(this.creating||Object.values(this.ledger.leases).some(row=>!terminal(row)))throw new Error('A browser invitation is already active');
         if(params.targetId!==undefined&&(typeof params.targetId!=='string'||!params.targetId||params.targetId.length>256))throw new Error('Invalid task target');
-        if(this.pruneLeases())await this.persist();
+        // Another create may have started during that save: check again before claiming the slot.
+        if(this.pruneLeases()){await this.persist();if(this.revocationWork)throw new Error('Browser invitations are stopped during bulk retirement');if(this.creating||Object.values(this.ledger.leases).some(row=>!terminal(row)))throw new Error('A browser invitation is already active');}
         this.creating=params;const generation=this.createGeneration;
         clearTimeout(this.transportIdleTimer);this.transportIdleTimer=undefined;
         const activationId=params.targetId?'activation:' + randomBytes(16).toString('hex'):undefined;
@@ -514,7 +520,7 @@ export class DesktopController {
           current();const result=await this.gateway.createProbe({ttlSeconds:params.ttlSeconds,permission:params.permission});
           try{current();}catch(error){const session=this.gateway.sessions.get(result.id);if(session)await this.gateway.end(session,error.handoffReason||'plugin_stop');throw error;}
           return{...result,...this.status(this.ledger.leases[result.id])};
-        }finally{context.signal?.removeEventListener('abort',cancelActivation);if(activationId)this.gate.release(activationId);this.creating=undefined;this.scheduleTransportIdle();}
+        }finally{context.signal?.removeEventListener('abort',cancelActivation);if(activationId)this.gate.release(activationId);if(this.creating===params)this.creating=undefined;this.gateway.enforceGate?.();this.scheduleTransportIdle();}
       }
       case 'status':return this.status(this.owned(params.owner,params.id));
       case 'wait':{

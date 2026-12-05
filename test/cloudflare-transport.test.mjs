@@ -295,3 +295,36 @@ test('a start that times out or cannot spawn is not retried', async t => {
   await assert.rejects(broken.ensure(19410), /Cloudflare startup failed \(connection: ENOENT\)/);
   assert.equal(tries, 1);
 });
+test('a dns readiness check never fetches the readiness asset', async t => {
+  let probes = 0;
+  const transport = await setup(t, () => registeringChild(), { probeImpl: async () => { probes++; return true; } });
+  assert.equal(await transport.ensure(19410, { verify: 'dns' }), 'https://fixture.trycloudflare.com');
+  assert.equal(probes, 0);
+  await assert.rejects(transport.ensure(19410, { verify: 'nope' }), /Invalid public transport readiness check/);
+});
+test('a link on a tunnel warmed through DNS only still waits for the readiness asset, once', async t => {
+  let probes = 0, answers = false;
+  const transport = await setup(t, () => registeringChild(), { startupTimeoutMs: 2000, probeImpl: async () => { probes++; return answers; } });
+  const origin = await transport.ensure(19410, { verify: 'dns' });
+  assert.equal(probes, 0);
+  setTimeout(() => { answers = true; }, 300);
+  assert.equal(await transport.ensure(19410), origin);
+  assert.ok(probes >= 2, 'probed until the asset answered');
+  const after = probes;
+  assert.equal(await transport.ensure(19410), origin);
+  assert.equal(probes, after, 'a checked tunnel is not checked again');
+});
+
+test('a link that joins a DNS-only warm-up in flight waits for the readiness asset', async t => {
+  let probes = 0;
+  const transport = await setup(t, () => registeringChild(), { probeImpl: async () => { probes++; return true; } });
+  const [warm, link] = await Promise.all([transport.ensure(19410, { verify: 'dns' }), transport.ensure(19410)]);
+  assert.equal(link, warm);
+  assert.equal(probes, 1);
+});
+
+test('a link on a DNS-only tunnel whose asset never answers fails with the HTTPS stage', async t => {
+  const transport = await setup(t, () => registeringChild(), { startupTimeoutMs: 300, probeImpl: async () => false });
+  await transport.ensure(19410, { verify: 'dns' });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(https: HTTP_NOT_READY\)/);
+});

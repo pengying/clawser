@@ -95,8 +95,8 @@ export function logSetupActivation(status, d) {
     (status.publicTransport === 'warming' ? status.phase === 'active'
       ? ' (local backend is active; public readiness continues in the background)'
       : ' (activation and public readiness are pending)'
-      : status.publicTransport === 'on-demand' ? ' (the tunnel starts with a link and stops after the idle period)'
-        : status.publicTransport === 'always-on' ? ' (the tunnel stays up while the controller runs)' : ''));
+      : status.publicTransport === 'on-demand' ? ' (the tunnel starts with a link and stops after the idle period; the viewer answers only while a link is open)'
+        : status.publicTransport === 'always-on' ? ' (the tunnel stays up; the viewer answers only while a link is open)' : ''));
 }
 
 export async function waitForSetupActivation(expected, d, localReady) {

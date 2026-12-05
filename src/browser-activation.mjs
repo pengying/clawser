@@ -173,7 +173,7 @@ export function createBrowserActivation({ api, binding, activate, cleanup = asyn
       }
       try {
         owned.prepared = binding.prepare();
-        owned.status = { ...owned.status, backend: owned.prepared.binding.backend, profile: owned.prepared.binding.profile, publicTransport: owned.prepared.binding.backend === 'novnc' ? 'on-demand' : owned.prepared.pluginConfig.cloudflare?.enabled === true || owned.prepared.pluginConfig.funnel?.enabled === true ? 'warming' : owned.prepared.pluginConfig.publicBaseUrl ? 'ready' : 'disabled', targetFingerprint: createHash('sha256').update(owned.prepared.fingerprint).digest('hex') };
+        owned.status = { ...owned.status, backend: owned.prepared.binding.backend, profile: owned.prepared.binding.profile, publicTransport: owned.prepared.binding.backend === 'novnc' ? 'always-on' : owned.prepared.pluginConfig.cloudflare?.enabled === true || owned.prepared.pluginConfig.funnel?.enabled === true ? 'warming' : owned.prepared.pluginConfig.publicBaseUrl ? 'ready' : 'disabled', targetFingerprint: createHash('sha256').update(owned.prepared.fingerprint).digest('hex') };
         owned.deadline = now() + publicationTimeoutMs;
         await transition(owned, 'awaiting-commit', 'Browser Handoff is awaiting configuration publication');
         if (terminal.has(owned.status.phase)) throw new Error('Browser Handoff activation stopped or superseded before configuration publication');
