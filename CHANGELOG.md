@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 1.1.2
 
 - Creating a link no longer fails when Cloudflare refuses to start a quick tunnel. Cloudflare limits how often anonymous quick tunnels can be created and answers 429 when it refuses one, and since the tunnel became on-demand in 1.1.0 the first link after each idle spell creates a new one. The start is now tried again after 5, 10 and 20 seconds, within the existing startup limit. When it still fails, the error says why, for example `provision: HTTP_429` or `process: EXIT_1`, instead of `connection: UNAVAILABLE`.
 
