@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 1.1.1
 
 - Touch mode now scrolls the page when you are zoomed in. Zoomed past Fit, a swipe only moved the zoomed view, and up and down there was often no room to move it, so the page could not be scrolled at all without zooming back out. A swipe now moves the zoomed view until it reaches an edge, and the rest of the movement scrolls the page.
 - Two fingers sliding together now scroll the page in Touch mode, as they do in Trackpad mode. Before, two fingers always zoomed. Spreading or pinching them still zooms.
