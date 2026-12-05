@@ -459,6 +459,140 @@ test('mobile scrolling reaches RFB before finger-up and stops immediately for pi
   await waitFor(`document.querySelector('#status').textContent.includes('Test browser destroyed.')`, 'Done completes');
 });
 
+// Zoomed in to read, a swipe moves the zoomed view until it reaches an edge and then scrolls the page,
+// and two fingers sliding together scroll the page while spreading or pinching still zooms.
+async function touchScrollPhone(t) {
+  const { cdp, evaluate, waitFor, peers, url } = await fixture(t);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await cdp.send('Page.navigate', { url });
+  await waitFor(`document.querySelector('#status')?.textContent === 'Control connected.' && document.querySelector('canvas')?.width === ${width}`, 'RFB connected');
+  await evaluate('__viewer.hideBar()');
+  const peer = peers.at(-1);
+  const touch = (type, points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id, radiusX: 1, radiusY: 1, force: 1 })) });
+  // Wheel steps on the RFB wire: buttons 4 and 5 scroll up and down, 6 and 7 left and right.
+  const wheel = () => peer.pointers.filter(event => event.mask & 0x78);
+  const down = () => wheel().filter(event => event.mask & 0x10).length, up = () => wheel().filter(event => event.mask & 0x08).length;
+  const sideways = () => wheel().filter(event => event.mask & 0x60).length;
+  const swipe = async (starts, dx, dy, steps = 10) => {
+    await touch('touchStart', starts);
+    for (let i = 1; i <= steps; i++) { await touch('touchMove', starts.map(([x, y]) => [x + dx * i / steps, y + dy * i / steps])); await pause(16); }
+    await touch('touchEnd', []); await pause(200);
+  };
+  const view = () => evaluate(`(() => { const v = document.querySelector('#viewport'); return { zoom: document.querySelector('#zoom-level').value, left: v.scrollLeft, top: v.scrollTop, maxLeft: v.scrollWidth - v.clientWidth, maxTop: v.scrollHeight - v.clientHeight }; })()`);
+  // Fingers with explicit ids, so one can lift while the others stay down.
+  const fingers = (type, points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y, id]) => ({ x, y, id, radiusX: 1, radiusY: 1, force: 1 })) });
+  return { evaluate, peer, touch, fingers, wheel, down, up, sideways, swipe, view };
+}
+
+test('Touch, zoomed in: a swipe moves the zoomed view to its edge, then scrolls the page', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.evaluate('__viewer.zoomTo(1)'); await pause(200);
+  const start = await phone.view();
+  assert.ok(start.maxLeft > 100, 'at 100% the screen is wider than the phone');
+  // Up and down: the zoomed view has little or no room, so the page scrolls.
+  await phone.swipe([[195, 600]], 0, -300);
+  assert.ok(phone.down() >= 3, `a swipe up scrolls the page down (${phone.down()} steps)`);
+  await phone.swipe([[195, 300]], 0, 300);
+  assert.ok(phone.up() >= 3, `a swipe down scrolls the page up (${phone.up()} steps)`);
+  // Sideways: the view pans first, and only the movement past its edge scrolls the page.
+  const before = phone.sideways();
+  await phone.swipe([[300, 400]], -150, 0);
+  const panned = await phone.view();
+  assert.ok(panned.left > start.left + 100, 'a swipe left pans the zoomed view');
+  assert.equal(phone.sideways(), before, 'while the view can pan, the page does not scroll sideways');
+  assert.ok(phone.peer.pointers.every(event => (event.mask & 7) === 0), 'scrolling never presses a remote mouse button');
+});
+
+test('Touch, zoomed in: a swipe that reaches the edge of the zoomed view carries on into the page', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.evaluate('__viewer.zoomTo(1)'); await pause(200);
+  const { maxLeft } = await phone.view();
+  await phone.evaluate(`document.querySelector('#viewport').scrollLeft = ${maxLeft - 50}`);
+  const before = phone.sideways();
+  await phone.swipe([[300, 400]], -200, 0);
+  assert.equal((await phone.view()).left, maxLeft, 'the view pans to its right edge');
+  assert.ok(phone.sideways() > before, 'the rest of the swipe scrolls the page sideways');
+});
+
+test('Touch, zoomed in: a pan that drifts a little across never scrolls the page that way', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.evaluate('__viewer.zoomTo(1)'); await pause(200);
+  const vertical = phone.up() + phone.down();
+  await phone.swipe([[300, 400]], -150, -12);
+  assert.equal(phone.up() + phone.down(), vertical, 'a sideways pan with a little upward drift sends no up or down steps');
+  await phone.evaluate('__viewer.zoomTo(2)'); await pause(200);
+  await phone.evaluate(`document.querySelector('#viewport').scrollLeft = 0`);
+  const sideways = phone.sideways();
+  await phone.swipe([[195, 400]], 12, -150);
+  assert.equal(phone.sideways(), sideways, 'an up-down pan with a little sideways drift at the left edge sends no sideways steps');
+});
+
+test('Touch, zoomed in: a slow drag still pans the view', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.evaluate('__viewer.zoomTo(1)'); await pause(200);
+  const start = (await phone.view()).left;
+  let x = 300;
+  await phone.touch('touchStart', [[x, 400]]);
+  for (let i = 0; i < 4; i++) { x -= 5; await phone.touch('touchMove', [[x, 400]]); }
+  const moved = (await phone.view()).left;
+  for (let i = 0; i < 100; i++) { x -= 0.2; await phone.touch('touchMove', [[x, 400]]); }
+  await phone.touch('touchEnd', []); await pause(100);
+  const end = (await phone.view()).left;
+  assert.ok(moved > start, 'the first 20 px pan the view');
+  assert.ok(end - moved >= 15, `100 moves of 0.2 px pan about 20 px more (${end - moved})`);
+});
+
+test('Touch: lifting one of three fingers mid-slide sends no burst of scrolling', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  const pts = [[100, 600, 0], [195, 600, 1], [290, 600, 2]];
+  await phone.fingers('touchStart', pts.slice(0, 2));
+  await phone.fingers('touchStart', pts);
+  for (let i = 1; i <= 6; i++) { await phone.fingers('touchMove', pts.map(([x, y, id]) => [x, y - 5 * i, id])); await pause(16); }
+  await pause(100);
+  const before = phone.wheel().length;
+  await phone.fingers('touchEnd', [[100, 570, 0]]);
+  await phone.fingers('touchMove', [[195, 569, 1], [290, 569, 2]]);
+  await pause(150);
+  assert.ok(phone.wheel().length - before <= 1, `1 px of movement after a finger lifts sends at most one step (${phone.wheel().length - before})`);
+  await phone.fingers('touchEnd', [[195, 569, 1], [290, 569, 2]]);
+});
+
+test('Touch, watching: two fingers that shift before spreading still zoom', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.evaluate('__viewer.setControlReady(false)');
+  const sent = phone.peer.pointers.length;
+  await phone.touch('touchStart', [[165, 500], [225, 500]]);
+  for (let i = 1; i <= 5; i++) { await phone.touch('touchMove', [[165, 500 - 2 * i], [225, 500 - 2 * i]]); await pause(16); }
+  for (let i = 1; i <= 10; i++) { await phone.touch('touchMove', [[165 - 6 * i, 490], [225 + 6 * i, 490]]); await pause(16); }
+  await phone.touch('touchEnd', []); await pause(200);
+  assert.notEqual((await phone.view()).zoom, 'Fit', 'the pinch zooms');
+  assert.equal(phone.peer.pointers.length, sent, 'watching sends nothing to the page');
+});
+
+test('Touch: two fingers sliding together scroll the page; spreading them still zooms and sends nothing', { skip: !assets || !existsSync(chromePath) }, async t => {
+  const phone = await touchScrollPhone(t);
+  await phone.swipe([[165, 600], [225, 600]], 0, -300);
+  assert.ok(phone.down() >= 3, `two fingers sliding up scroll the page down (${phone.down()} steps)`);
+  assert.equal((await phone.view()).zoom, 'Fit', 'sliding does not zoom');
+  await phone.evaluate('__viewer.zoomTo(1)'); await pause(200);
+  const zoomedDown = phone.down();
+  await phone.swipe([[165, 600], [225, 600]], 0, -300);
+  assert.ok(phone.down() > zoomedDown + 2, 'zoomed in, two fingers still scroll the page');
+  // Sideways, where the zoomed view has room, two fingers scroll the page and leave the view where it is.
+  const { left } = await phone.view(), sideways = phone.sideways();
+  await phone.swipe([[165, 400], [225, 400]], -150, 0);
+  assert.equal((await phone.view()).left, left, 'two fingers do not pan the zoomed view');
+  assert.ok(phone.sideways() > sideways, 'two fingers sliding sideways scroll the page sideways');
+  await phone.evaluate("__viewer.zoomTo('fit')"); await pause(200);
+  const sent = phone.peer.pointers.length;
+  await phone.touch('touchStart', [[165, 500], [225, 500]]);
+  for (let i = 1; i <= 10; i++) { await phone.touch('touchMove', [[165 - 6 * i, 500], [225 + 6 * i, 500]]); await pause(16); }
+  await phone.touch('touchEnd', []); await pause(200);
+  assert.notEqual((await phone.view()).zoom, 'Fit', 'spreading two fingers zooms in');
+  assert.equal(phone.peer.pointers.length, sent, 'a pinch sends nothing to the page');
+});
+
 test('a stationary touch holds the remote button until lift; taps still click and early swipes still scroll', {
   skip: !assets ? 'set NOVNC_ASSETS_DIR to the noVNC 1.7.0 source tree' : !existsSync(chromePath) ? 'Chrome unavailable' : false,
 }, async (t) => {

@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Touch mode now scrolls the page when you are zoomed in. Zoomed past Fit, a swipe only moved the zoomed view, and up and down there was often no room to move it, so the page could not be scrolled at all without zooming back out. A swipe now moves the zoomed view until it reaches an edge, and the rest of the movement scrolls the page.
+- Two fingers sliding together now scroll the page in Touch mode, as they do in Trackpad mode. Before, two fingers always zoomed. Spreading or pinching them still zooms.
+
 ## 1.1.0
 
 - Tapping a card field in Google's payment form (for example Play Console's sign-up fee) now opens your phone's keyboard. The form runs in a frame from another origin on the same site (payments.google.com inside play.google.com). Chrome keeps such a frame in the page's own process, so it has no debugging target of its own and the page cannot read into it, and the focus check answered that nothing was focused. The check now follows the focused frame down the page's frame tree. A frame it cannot read, more nested frames than it checks, or running out of time now answers "unknown", which leaves the keyboard as it is, rather than "nothing focused".
