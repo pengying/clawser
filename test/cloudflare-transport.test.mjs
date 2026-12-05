@@ -209,3 +209,89 @@ test('the child pid is recorded at spawn and forgotten once it exits', async t =
   for (let attempt = 0; attempt < 100 && existsSync(join(transport.stateDir, 'cloudflared.pid')); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(existsSync(join(transport.stateDir, 'cloudflared.pid')), false);
 });
+
+// Cloudflare limits how often anonymous quick tunnels can be created. A refused cloudflared prints the status and exits
+// before any connection registers.
+function refusedChild(status = 429) {
+  const child = new Child();
+  setImmediate(() => {
+    child.stderr.write(`2026-12-04T20:00:00Z ERR quick tunnel provisioning failed with status ${status}: [10000] Tunnelstore request failed\n`);
+    setImmediate(() => { child.exitCode = 1; child.emit('exit', 1, null); child.emit('close', 1, null); });
+  });
+  return child;
+}
+function registeringChild() {
+  const child = new Child();
+  setImmediate(() => child.stdout.write('https://fixture.trycloudflare.com\nRegistered tunnel connection\n'));
+  return child;
+}
+test('a quick tunnel Cloudflare refuses is retried until one registers', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => (++spawned <= 2 ? refusedChild() : registeringChild()), { retryDelaysMs: [5, 5, 5] });
+  assert.equal(await transport.ensure(19410), 'https://fixture.trycloudflare.com');
+  assert.equal(spawned, 3);
+});
+test('when every attempt is refused, the error names the provisioning status', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => { spawned++; return refusedChild(429); }, { retryDelaysMs: [5, 5] });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(provision: HTTP_429\)/);
+  assert.equal(spawned, 3, 'the first try and both retries');
+});
+test('a cloudflared that exits before connecting without saying why reports its exit code', async t => {
+  const transport = await setup(t, () => { const child = new Child(); setImmediate(() => { child.exitCode = 1; child.emit('exit', 1, null); child.emit('close', 1, null); }); return child; }, { retryDelaysMs: [] });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(process: EXIT_1\)/);
+});
+for (const how of ['stop', 'close']) {
+  test(`${how}() during the pause before a retry ends it at once and starts no further cloudflared`, async t => {
+    let spawned = 0;
+    const transport = await setup(t, () => { spawned++; return refusedChild(); }, { retryDelaysMs: [5000] });
+    const ready = transport.ensure(19410);
+    while (spawned < 1) await new Promise(setImmediate);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const started = Date.now();
+    await transport[how]();
+    await assert.rejects(ready, how === 'stop' ? /Cloudflare startup failed \(closed: ABORTED\)/ : /closed/);
+    assert.ok(Date.now() - started < 500, `the pause ended at once (${Date.now() - started} ms)`);
+    assert.equal(spawned, 1);
+  });
+}
+test('a retry that would end after the startup deadline is not tried', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => { spawned++; return refusedChild(); }, { startupTimeoutMs: 100, retryDelaysMs: [500] });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(provision: HTTP_429\)/);
+  assert.equal(spawned, 1);
+});
+test('a retry needs time left to run, not only to start', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => { spawned++; return refusedChild(); }, { startupTimeoutMs: 1000, retryDelaysMs: [5], minAttemptMs: 2000 });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(provision: HTTP_429\)/);
+  assert.equal(spawned, 1);
+});
+test('a refused start that exits just before the deadline still says why', async t => {
+  const transport = await setup(t, () => {
+    const child = new Child();
+    setImmediate(() => child.stderr.write('ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed\n'));
+    // No close event: its output is read after the fallback wait, past the 200 ms deadline.
+    setTimeout(() => { child.exitCode = 1; child.emit('exit', 1, null); }, 100);
+    return child;
+  }, { startupTimeoutMs: 200, retryDelaysMs: [] });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(provision: HTTP_429\)/);
+});
+test('a retried start keeps the pid record of the cloudflared that is running', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => { const child = ++spawned === 1 ? refusedChild() : registeringChild(); child.pid = 5000 + spawned; return child; },
+    { retryDelaysMs: [0], minAttemptMs: 0, procRoot: await mkdtemp(join(tmpdir(), 'handoff-cloudflare-proc-')) });
+  await transport.ensure(19410);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(JSON.parse(await readFile(join(transport.stateDir, 'cloudflared.pid'), 'utf8')).pid, 5002);
+});
+test('a start that times out or cannot spawn is not retried', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => { spawned++; return new Child(); }, { startupTimeoutMs: 50, retryDelaysMs: [5], minAttemptMs: 0 });
+  await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(connection: TIMEOUT\)/);
+  assert.equal(spawned, 1);
+  let tries = 0;
+  const broken = await setup(t, () => { tries++; const child = new Child(); setImmediate(() => child.emit('error', Object.assign(new Error('spawn failed'), { code: 'ENOENT' }))); return child; }, { retryDelaysMs: [5], minAttemptMs: 0 });
+  await assert.rejects(broken.ensure(19410), /Cloudflare startup failed \(connection: ENOENT\)/);
+  assert.equal(tries, 1);
+});
