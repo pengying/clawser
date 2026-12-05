@@ -1037,19 +1037,71 @@ function beginPinch(touches) {
   touchGesture = { pinch: true, distance: touchDistance(touches), scale: displayScale,
     pixel: { x: (point.x - rect.left) / displayScale, y: (point.y - rect.top) / displayScale } };
 }
+// Zoomed past Fit, a swipe moves the zoomed view first. Only the movement past the view's edge is left in the
+// gesture's wheel, so the page scrolls once the view can go no further that way.
+// Only the swipe's own direction (decided when it starts moving) carries on into the page, so a sideways pan that
+// drifts a little up or down never scrolls the page. The browser clamps the view and moves it in whole pixels; what it
+// did not move stays in the wheel, so slow swipes still pan.
+function panView(gesture) {
+  for (const [axis, prop] of [['X', 'scrollLeft'], ['Y', 'scrollTop']]) {
+    const want = gesture[`wheel${axis}`];
+    if (!want) continue;
+    const before = viewport[prop];
+    viewport[prop] = before + want;
+    const left = want - (viewport[prop] - before);
+    gesture[`wheel${axis}`] = axis === gesture.axis ? left : Math.max(-0.99, Math.min(0.99, left));
+  }
+  // The page scrolls under the finger where it is now, not where it landed before the view moved.
+  if (!gesture.scrolled) { gesture.wheelAt = { x: gesture.lastX, y: gesture.lastY }; }
+}
+// Two fingers in Touch stay undecided until spread or midpoint travel passes a few px, as in Trackpad: spreading or
+// pinching zooms, sliding together scrolls the page under the fingers. Spread wins ties.
+function beginTwoFingers(touches) {
+  beginPinch(touches);
+  // Watching, two fingers can only zoom, as before.
+  if (!controlReady || accessEnded) return;
+  const mid = midpoint(touches);
+  Object.assign(touchGesture, { two: true, mode: undefined, mid0: mid, mid, canvas: screen.querySelector('canvas') });
+}
+// A finger joins or lifts: a decided gesture carries on from where the fingers are now, with no jump. A pinch that
+// Trackpad began stays a plain pinch.
+function fingersChanged(touches) {
+  const gesture = touchGesture;
+  if (gesture?.pinch && !gesture.two) { beginPinch(touches); return; }
+  if (!gesture?.two || !gesture.mode) { beginTwoFingers(touches); return; }
+  if (gesture.mode === 'pinch') { beginTwoFingers(touches); if (touchGesture.two) touchGesture.mode = 'pinch'; return; }
+  gesture.mid = midpoint(touches);
+}
+// True while the two fingers are sliding (or not yet decided): the caller then does not zoom.
+function twoFingerSlide(gesture, touches) {
+  const mid = midpoint(touches);
+  if (!gesture.mode) {
+    const spread = Math.abs(touchDistance(touches) - gesture.distance), travel = Math.hypot(mid.x - gesture.mid0.x, mid.y - gesture.mid0.y);
+    if (Math.max(spread, travel) <= padDecideSlop) return true;
+    gesture.mode = spread >= travel ? 'pinch' : 'slide';
+    if (gesture.mode === 'slide') gesture.scroll = { canvas: gesture.canvas, x: gesture.mid0.x, y: gesture.mid0.y, wheelX: 0, wheelY: 0, scrolled: false };
+  }
+  if (gesture.mode !== 'slide') return false;
+  gesture.scroll.wheelX += gesture.mid.x - mid.x;
+  gesture.scroll.wheelY += gesture.mid.y - mid.y;
+  gesture.mid = mid;
+  if (gesture.scroll.canvas && controlReady && !accessEnded) scrollTouch(gesture.scroll);
+  return true;
+}
 function scrollTouch(gesture) {
   const step = (axis, direction) => {
     // noVNC 1.7 converts each 50px wheel threshold to a native RFB wheel step
     // and clears its accumulator. Keep sub-step movement in this gesture so
     // pinch/cancel can discard it without touching noVNC's private state.
     gesture.canvas.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
-      clientX: gesture.x, clientY: gesture.y, buttons: 0, deltaMode: 0,
+      clientX: gesture.wheelAt?.x ?? gesture.x, clientY: gesture.wheelAt?.y ?? gesture.y, buttons: 0, deltaMode: 0,
       deltaX: axis === 'X' ? direction * 50 : 0, deltaY: axis === 'Y' ? direction * 50 : 0 }));
   };
   if (!gesture.scrolled) {
-    const axis = Math.abs(gesture.wheelX) > Math.abs(gesture.wheelY) ? 'X' : 'Y';
-    step(axis, Math.sign(gesture[`wheel${axis}`]));
-    gesture[`wheel${axis}`] = 0;
+    const axis = Math.abs(gesture.wheelX) > Math.abs(gesture.wheelY) ? 'X' : 'Y', first = gesture[`wheel${axis}`];
+    step(axis, Math.sign(first));
+    // The first step answers the first few px at once. Movement past one step's worth still counts.
+    gesture[`wheel${axis}`] = first - Math.sign(first) * Math.min(Math.abs(first), 24);
     gesture.scrolled = true;
   }
   for (const axis of ['X', 'Y']) {
@@ -1118,14 +1170,13 @@ for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) windo
     // The first touch on the page in control tucks the bar away, and the same gesture carries on below. Focus stays where it is.
     if (controlReady && !accessEnded && !barHidden() && !touchGesture && !padGesture) hideBar();
     if (padGesture || (!touchGesture && inputMode === 'trackpad' && controlReady && !accessEnded)) return trackpadTouch(type, touches);
-    if (touches.length >= 2) beginPinch(touches);
+    if (touches.length >= 2) fingersChanged(touches);
     else if (!touchGesture) {
       const canvas = screen.querySelector('canvas'), size = framebufferSize();
       if (!canvas || !size) return;
       const kind = displayScale > fitScale(size) + 0.001 ? 'pan' : 'scroll';
       touchGesture = { pinch: false, kind, canvas, x: touches[0].clientX, y: touches[0].clientY,
-        lastX: touches[0].clientX, lastY: touches[0].clientY,
-        left: viewport.scrollLeft, top: viewport.scrollTop, moved: false, wheelX: 0, wheelY: 0 };
+        lastX: touches[0].clientX, lastY: touches[0].clientY, moved: false, wheelX: 0, wheelY: 0 };
       if (controlReady && !accessEnded) touchGesture.holdTimer = setTimeout(beginHold, holdDelayMs, touchGesture);
     }
     return;
@@ -1135,7 +1186,8 @@ for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) windo
   if (type === 'touchmove') {
     if (touchGesture.swallowed) return;
     if (touches.length >= 2) {
-      if (!touchGesture.pinch) beginPinch(touches);
+      if (!touchGesture.pinch) beginTwoFingers(touches);
+      if (touchGesture.two && twoFingerSlide(touchGesture, touches)) return;
       const center = midpoint(touches);
       zoomTo(touchGesture.scale * touchDistance(touches) / Math.max(1, touchGesture.distance), { ...center, pixel: touchGesture.pixel });
     } else if (!touchGesture.pinch && touches.length) {
@@ -1149,16 +1201,15 @@ for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) windo
         return;
       }
       const dx = x - gesture.x, dy = y - gesture.y;
-      gesture.moved ||= Math.hypot(dx, dy) > 8;
+      if (!gesture.moved && Math.hypot(dx, dy) > 8) { gesture.moved = true; gesture.axis = Math.abs(dx) >= Math.abs(dy) ? 'X' : 'Y'; }
       if (gesture.moved) clearTimeout(gesture.holdTimer);
-      if (gesture.moved && gesture.kind === 'pan') {
-        viewport.scrollLeft = gesture.left - dx;
-        viewport.scrollTop = gesture.top - dy;
-      } else if (gesture.moved && controlReady && !accessEnded) scrollTouch(gesture);
+      if (!gesture.moved) return;
+      if (gesture.kind === 'pan') panView(gesture);
+      if (controlReady && !accessEnded && (gesture.scrolled || Math.max(Math.abs(gesture.wheelX), Math.abs(gesture.wheelY)) >= 8)) scrollTouch(gesture);
     }
     return;
   }
-  if (touches.length) return;
+  if (touches.length) { if (touches.length >= 2 && touchGesture.pinch) fingersChanged(touches); return; }
   const gesture = touchGesture;
   releaseTouchDrag(gesture);
   touchGesture = undefined;
