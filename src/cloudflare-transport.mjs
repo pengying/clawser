@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const safeErrorCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EISDIR', 'ENOENT', 'EMFILE', 'ENFILE', 'EDQUOT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
 function safeErrorCode(error, fallback) {
@@ -20,11 +21,13 @@ const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, millise
 
 // Transport routing only. The viewer gateway remains responsible for auth.
 export class CloudflareTransport extends EventEmitter {
-  constructor({ binaryPath, stateDir, startupTimeoutMs = 60_000, spawnImpl = spawn, probeImpl, dnsProbeImpl, probePath = '/browser/assets/probe.css', procRoot = '/proc', killImpl = (pid, signal) => process.kill(pid, signal) } = {}) {
+  constructor({ binaryPath, stateDir, startupTimeoutMs = 60_000, retryDelaysMs = [5000, 10_000, 20_000], minAttemptMs = 15_000, spawnImpl = spawn, probeImpl, dnsProbeImpl, probePath = '/browser/assets/probe.css', procRoot = '/proc', killImpl = (pid, signal) => process.kill(pid, signal) } = {}) {
     super();
     if (!isAbsolute(binaryPath || '') || !isAbsolute(stateDir || '')) throw new Error('Cloudflare transport requires absolute binary/state paths');
     if (!['/browser/assets/probe.css', '/assets/style.css'].includes(probePath)) throw new Error('Invalid public transport readiness asset');
-    Object.assign(this, { binaryPath, stateDir, startupTimeoutMs, spawnImpl, procRoot, killImpl, stops: 0 });
+    if (!Array.isArray(retryDelaysMs) || !retryDelaysMs.every(ms => Number.isInteger(ms) && ms >= 0)) throw new Error('Invalid Cloudflare retry delays');
+    if (!Number.isInteger(minAttemptMs) || minAttemptMs < 0) throw new Error('Invalid Cloudflare attempt time');
+    Object.assign(this, { binaryPath, stateDir, startupTimeoutMs, retryDelaysMs, minAttemptMs, spawnImpl, procRoot, killImpl, stops: 0 });
     this.probe = probeImpl || (async (origin, signal) => {
       const response = await fetch(origin + probePath, { signal, redirect: 'error' });
       await response.body?.cancel();
@@ -101,17 +104,45 @@ export class CloudflareTransport extends EventEmitter {
     const config = join(this.stateDir, CONFIG_NAME);
     await writeFile(config, '{}\n', { mode: 0o600 });
     halted();
+    // Cloudflare limits how often anonymous quick tunnels can be created and answers 429 when it refuses one;
+    // cloudflared then exits before any connection registers. Such a start is tried again after a pause, as long
+    // as the retry still has minAttemptMs to run before the startup deadline. A stop() or close() during the pause
+    // ends it at once.
+    const deadline = Date.now() + this.startupTimeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.attempt(config, deadline); } catch (error) {
+        const wait = this.retryDelaysMs[attempt];
+        if (!error.retryable || wait === undefined || Date.now() + wait + this.minAttemptMs >= deadline) throw error;
+        halted();
+        const pause = this.startupAbort = new AbortController();
+        await delay(wait, undefined, { signal: pause.signal }).catch(() => {});
+        halted();
+        if (Date.now() + this.minAttemptMs >= deadline) throw error;
+      }
+    }
+  }
+  async attempt(config, deadline) {
     const child = this.child = this.spawnImpl(this.binaryPath, ['tunnel', '--config', config, '--no-autoupdate', '--metrics', '127.0.0.1:0', '--url', 'http://127.0.0.1:' + this.port], { stdio: ['ignore', 'pipe', 'pipe'] });
     // Recorded at once, so a parent that dies during the minute-long startup still leaves a pid to reap.
     const recorded = Number.isSafeInteger(child.pid) ? writeFile(join(this.stateDir, PID_NAME), JSON.stringify({ pid: child.pid, startedAt: Date.now() }) + '\n', { mode: 0o600 }).catch(() => {}) : Promise.resolve();
-    child.once('exit', () => { void recorded.then(() => this.forgetPid(new Set([child.pid]))); });
-    const abort = this.startupAbort = new AbortController(), deadline = Date.now() + this.startupTimeoutMs;
+    // A retry waits for this to finish, so it can never remove the next child's record.
+    let forgotten = Promise.resolve();
+    child.once('exit', () => { forgotten = recorded.then(() => this.forgetPid(new Set([child.pid]))); });
+    const abort = this.startupAbort = new AbortController();
     let output = '', origin, connected = false, settled = false, timer;
     const ready = new Promise((resolve, reject) => {
       const fail = error => {
         if (settled) return;
         settled = true; clearTimeout(timer);
-        reject(startupError('connection', safeErrorCode(error, 'UNAVAILABLE')));
+        reject(error instanceof Error && error.message.startsWith('Cloudflare startup failed') ? error : startupError('connection', safeErrorCode(error, 'UNAVAILABLE')));
+      };
+      // An exit before any connection registered: say why, from cloudflared's own last words once its output has
+      // drained. A refused quick tunnel names Cloudflare's status. Only a child stop() let go is no failure to retry.
+      const exitedEarly = () => {
+        if (settled) return;
+        if (this.closed || this.child !== child) { fail(startupError('closed', 'ABORTED')); return; }
+        const status = output.match(/quick tunnel provisioning failed with status ([1-5]\d\d)\b/)?.[1];
+        fail(Object.assign(status ? startupError('provision', 'HTTP_' + status) : startupError('process', processCode(child)), { retryable: true }));
       };
       const consume = async chunk => {
         output = (output + chunk.toString()).slice(-16_384);
@@ -147,15 +178,23 @@ export class CloudflareTransport extends EventEmitter {
       child.once('error', fail);
       child.once('exit', () => {
         // A child that stop() let go is no failure, but its pending startup still settles now.
-        fail();
+        if (!settled) {
+          // The deadline no longer applies: the child is gone, and what remains is saying why.
+          clearTimeout(timer);
+          if (this.closed || this.child !== child) exitedEarly();
+          else {
+            const late = setTimeout(exitedEarly, 250);
+            child.once('close', () => { clearTimeout(late); exitedEarly(); });
+          }
+        }
         if (this.child !== child) return;
         const hadOrigin = Boolean(this.origin); this.origin = undefined;
         if (!this.closed && hadOrigin) this.emit('failure', new Error('Cloudflare tunnel stopped'));
       });
-      timer = setTimeout(() => fail({ name: 'TimeoutError' }), this.startupTimeoutMs);
+      timer = setTimeout(() => fail({ name: 'TimeoutError' }), Math.max(1, deadline - Date.now()));
     });
     try { return await ready; }
-    catch (error) { await this.stopChild(child); if (this.child === child) this.child = undefined; throw error; }
+    catch (error) { await this.stopChild(child); if (this.child === child) this.child = undefined; await forgotten; throw error; }
   }
   async stopChild(child) {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;

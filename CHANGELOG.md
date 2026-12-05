@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- Creating a link no longer fails when Cloudflare refuses to start a quick tunnel. Cloudflare limits how often anonymous quick tunnels can be created and answers 429 when it refuses one, and since the tunnel became on-demand in 1.1.0 the first link after each idle spell creates a new one. The start is now tried again after 5, 10 and 20 seconds, within the existing startup limit. When it still fails, the error says why, for example `provision: HTTP_429` or `process: EXIT_1`, instead of `connection: UNAVAILABLE`.
+
 ## 1.1.1
 
 - Touch mode now scrolls the page when you are zoomed in. Zoomed past Fit, a swipe only moved the zoomed view, and up and down there was often no room to move it, so the page could not be scrolled at all without zooming back out. A swipe now moves the zoomed view until it reaches an edge, and the rest of the movement scrolls the page.
