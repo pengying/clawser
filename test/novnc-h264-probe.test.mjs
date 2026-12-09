@@ -37,7 +37,7 @@ async function browser(t, { decoder } = {}) {
   const gateway = new NoVncProbeGateway({ supervisor, noVncAssetsDir: assets, prefix: '/browser/', completionDisposition: 'retained' });
   await gateway.start({ port: 0 });
   const profile = await mkdtemp(join(tmpdir(), 'novnc-h264-'));
-  const chrome = spawn(chromePath, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+  const chrome = spawn(chromePath, ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
   let cdp;
   t.after(async () => {

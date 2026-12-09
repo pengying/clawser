@@ -14,7 +14,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('the whole remote page fits on screens wider than the browser and taps still map to it', { skip: !existsSync(chromePath) }, async t => {
   const profile = await mkdtemp(join(tmpdir(), 'handoff-fit-ui-'));
-  const chrome = spawn(chromePath, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+  const chrome = spawn(chromePath, ['--headless=new', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
   let cdp, server;
   t.after(async () => {
