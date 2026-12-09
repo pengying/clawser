@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CdpBrowser, CdpConnection } from '../src/cdp.mjs';
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
-async function until(fn){for(let n=0;n<160;n++){try{const result=await fn();if(result)return result;}catch{}await pause(20);}throw new Error('Disposable browser startup');}
+// A cold CI runner can take several seconds to start Chrome; poll quickly but allow 30 s.
+async function until(fn,timeoutMs=30_000){for(const deadline=Date.now()+timeoutMs;Date.now()<deadline;await pause(20)){try{const result=await fn();if(result)return result;}catch{}}throw new Error('Disposable browser startup');}
 
 test('discard-only paint assistance preserves viewport and another CDP session emulation',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'paint-geometry-'));
