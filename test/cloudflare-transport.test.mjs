@@ -328,3 +328,70 @@ test('a link on a DNS-only tunnel whose asset never answers fails with the HTTPS
   await transport.ensure(19410, { verify: 'dns' });
   await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(https: HTTP_NOT_READY\)/);
 });
+
+// Cloudflare can drop a quick tunnel while its cloudflared keeps running (seen 2026-12-19: hostname NXDOMAIN,
+// /ready 503 with readyConnections 0, tens of thousands of failed re-registrations, process still alive).
+function numberedChild(spawned, metrics = '127.0.0.1:4000' + spawned) {
+  const child = new Child(); child.pid = 6000 + spawned;
+  setImmediate(() => child.stderr.write('INF Starting metrics server on ' + metrics + '/metrics\nhttps://fixture-' + spawned + '.trycloudflare.com\nRegistered tunnel connection\n'));
+  return child;
+}
+test('a warm tunnel whose cloudflared lost every connection is replaced before its address is handed out', async t => {
+  const children = [], asked = [];
+  const transport = await setup(t, () => { const child = numberedChild(children.length + 1); children.push(child); return child; }, {
+    readyGraceMs: 50, readyImpl: async address => { asked.push(address); return address !== '127.0.0.1:40001'; },
+  });
+  const failures = []; transport.on('failure', error => failures.push(error.message));
+  assert.equal(await transport.ensure(19410, { verify: 'dns' }), 'https://fixture-1.trycloudflare.com');
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com');
+  assert.equal(children.length, 2);
+  assert.equal(children[0].signalCode, 'SIGTERM');
+  assert.ok(asked.includes('127.0.0.1:40001'), 'asked the old cloudflared on its own metrics address');
+  assert.deepEqual(failures, ['Cloudflare tunnel stopped'], 'the outage is reported like any stopped tunnel');
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com', 'a ready replacement is kept');
+  assert.equal(children.length, 2);
+});
+test('a warm tunnel that is briefly reconnecting is kept', async t => {
+  let spawned = 0, checks = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 2000, readyImpl: async () => ++checks > 2 });
+  const origin = await transport.ensure(19410);
+  assert.equal(await transport.ensure(19410), origin);
+  assert.equal(spawned, 1);
+  assert.equal(checks, 3);
+});
+test('a warm tunnel whose readiness cannot be read is kept', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 50, readyImpl: async () => undefined });
+  const origin = await transport.ensure(19410);
+  assert.equal(await transport.ensure(19410), origin);
+  assert.equal(spawned, 1);
+});
+test('a warm tunnel whose public hostname Cloudflare deleted is replaced once it is past the negative-cache window', async t => {
+  let spawned = 0, now = 1_000_000;
+  const dead = new Set();
+  const transport = await setup(t, () => numberedChild(++spawned), {
+    readyImpl: async () => true, staleDnsAfterMs: 120_000, now: () => now,
+    dnsProbeImpl: async origin => { if (dead.has(origin)) throw Object.assign(new Error('gone'), { code: 'DNS_STATUS_3' }); return true; },
+  });
+  const first = await transport.ensure(19410);
+  dead.add(first);
+  assert.equal(await transport.ensure(19410), first, 'a just-published hostname may still be negatively cached somewhere');
+  now += 120_000;
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com');
+  assert.equal(spawned, 2);
+});
+test('default readiness check reads cloudflared /ready: 200 ready, 503 not ready, anything else unknown', async t => {
+  const { createServer } = await import('node:http');
+  let status = 200;
+  const server = createServer((request, response) => { response.statusCode = request.url === '/ready' ? status : 404; response.end('{}'); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const transport = await setup(t, () => new Child());
+  const address = '127.0.0.1:' + server.address().port;
+  assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), true);
+  status = 503; assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), false);
+  status = 404; assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), undefined);
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), undefined);
+});
