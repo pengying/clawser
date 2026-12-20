@@ -395,3 +395,47 @@ test('default readiness check reads cloudflared /ready: 200 ready, 503 not ready
   await new Promise(resolve => server.close(resolve));
   assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), undefined);
 });
+test('a stop() while a warm tunnel is being checked starts no new tunnel', async t => {
+  let spawned = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 50, readyImpl: async () => { await gate; return false; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const pending = transport.ensure(19410, { verify: 'dns' });
+  await new Promise(setImmediate);
+  await transport.stop();
+  release();
+  await assert.rejects(pending, /Cloudflare startup failed \(closed: ABORTED\)/);
+  assert.equal(spawned, 1);
+  assert.equal(transport.running, false);
+});
+test('a close() while a warm tunnel is being checked fails as closed', async t => {
+  let spawned = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const transport = await setup(t, () => {
+    const child = numberedChild(++spawned);
+    child.kill = function (signal) { setTimeout(() => { this.signalCode = signal; this.emit('exit', null, signal); }, 300); return true; };
+    return child;
+  }, { readyGraceMs: 50, readyImpl: async () => { await gate; return false; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const pending = transport.ensure(19410, { verify: 'dns' });
+  await new Promise(setImmediate);
+  const closing = transport.close();
+  release();
+  await assert.rejects(pending, /Cloudflare transport is closed/);
+  await closing;
+  assert.equal(spawned, 1);
+});
+test('concurrent links on a lost tunnel check it once and start one replacement', async t => {
+  let spawned = 0, checks = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 0, readyImpl: async address => { checks++; return address !== '127.0.0.1:40001'; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const [a, b] = await Promise.all([transport.ensure(19410), transport.ensure(19410)]);
+  assert.equal(a, 'https://fixture-2.trycloudflare.com'); assert.equal(b, a);
+  assert.equal(spawned, 2);
+  assert.equal(checks, 1);
+});
+test('readiness grace and DNS age must be whole milliseconds', async () => {
+  for (const options of [{ readyGraceMs: NaN }, { readyGraceMs: -1 }, { staleDnsAfterMs: 1.5 }]) {
+    assert.throws(() => new CloudflareTransport({ binaryPath: '/fixture/cloudflared', stateDir: '/tmp/x', ...options }), /Invalid Cloudflare readiness timing/);
+  }
+});

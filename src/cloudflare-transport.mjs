@@ -29,6 +29,7 @@ export class CloudflareTransport extends EventEmitter {
     if (!['/browser/assets/probe.css', '/assets/style.css'].includes(probePath)) throw new Error('Invalid public transport readiness asset');
     if (!Array.isArray(retryDelaysMs) || !retryDelaysMs.every(ms => Number.isInteger(ms) && ms >= 0)) throw new Error('Invalid Cloudflare retry delays');
     if (!Number.isInteger(minAttemptMs) || minAttemptMs < 0) throw new Error('Invalid Cloudflare attempt time');
+    if (![readyGraceMs, staleDnsAfterMs].every(ms => Number.isInteger(ms) && ms >= 0)) throw new Error('Invalid Cloudflare readiness timing');
     Object.assign(this, { binaryPath, stateDir, startupTimeoutMs, retryDelaysMs, minAttemptMs, spawnImpl, procRoot, killImpl, readyGraceMs, staleDnsAfterMs, now, stops: 0 });
     // cloudflared answers /ready with 200 while at least one edge connection is registered and 503 while none is.
     // Anything else, or no answer, leaves readiness unknown.
@@ -102,7 +103,13 @@ export class CloudflareTransport extends EventEmitter {
     if (this.port && this.port !== port) throw new Error('Cloudflare target cannot change');
     this.port = port;
     let origin;
-    if (this.origin && this.running) await this.replaceIfLost();
+    if (this.origin && this.running) {
+      // A stop() or close() during the check ends this call; it must not start a tunnel they just let go.
+      const stops = this.stops;
+      await this.replaceIfLost();
+      if (this.closed) throw new Error('Cloudflare transport is closed');
+      if (this.stops !== stops) throw startupError('closed', 'ABORTED');
+    }
     if (this.origin && this.child?.exitCode === null && this.child?.signalCode === null) origin = this.origin;
     else if (this.opening) origin = await this.opening;
     else {
