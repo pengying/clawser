@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
+import https from 'node:https';
+import { isIPv4 } from 'node:net';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const safeErrorCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EISDIR', 'ENOENT', 'EMFILE', 'ENFILE', 'EDQUOT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
+const safeErrorCodes = new Set(['ENOTFOUND', 'ENODATA', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EISDIR', 'ENOENT', 'EMFILE', 'ENFILE', 'EDQUOT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
 function safeErrorCode(error, fallback) {
   // Raw messages/causes may contain the temporary hostname, paths or URLs.
   for (let current = error, depth = 0; current && depth < 4; current = current.cause, depth++) {
@@ -18,6 +20,46 @@ function startupError(stage, code) { return new Error('Cloudflare startup failed
 function processCode(child) { return Number.isInteger(child.exitCode) ? 'EXIT_' + child.exitCode : 'PROCESS_EXIT'; }
 const CONFIG_NAME = 'quick-tunnel.yml', PID_NAME = 'cloudflared.pid', RECEIPT_NAME = 'transport.json';
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+// Cloudflare's own resolver knows a new quick-tunnel hostname 10 to 25 seconds before most others, and a resolver
+// asked in that gap caches NXDOMAIN for it, so asking the system resolver could fail every check until the deadline.
+// Both readiness checks therefore ask Cloudflare's DNS directly. Answers the A record's IPv4 addresses, none while
+// the name has no address yet, and throws DNS_STATUS_<rcode> for an error answer (3 is NXDOMAIN).
+export async function cloudflareAddresses(name, signal) {
+  const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=A', {
+    headers: { accept: 'application/dns-json' }, signal,
+  });
+  if (!response.ok) throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
+  const result = await response.json();
+  if (Number.isInteger(result.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
+  if (result.Status !== 0 || !Array.isArray(result.Answer)) return [];
+  return result.Answer.filter(answer => answer?.type === 1 && isIPv4(answer.data)).map(answer => answer.data);
+}
+// GETs `url` and answers true for a 2xx status. Only the connection's address comes from `resolve`; the hostname
+// stays the TLS server name and Host header, and the certificate is verified against it and the system CAs as usual
+// (`ca` is for tests).
+export function httpsProbe(url, { signal, resolve = cloudflareAddresses, ca } = {}) {
+  const target = new URL(url);
+  if (target.protocol !== 'https:') return Promise.reject(new Error('Readiness probe requires HTTPS'));
+  const lookup = (hostname, options, callback) => {
+    resolve(hostname, signal).then(addresses => {
+      if (!addresses.length) throw Object.assign(new Error('DNS response has no address'), { code: 'ENODATA' });
+      if (options?.all) callback(null, addresses.map(address => ({ address, family: 4 })));
+      else callback(null, addresses[0], 4);
+    }).catch(error => callback(error));
+  };
+  return new Promise((settle, fail) => {
+    const request = https.request({ hostname: target.hostname, port: target.port || 443, path: target.pathname + target.search, method: 'GET', lookup, agent: false, signal, ...(ca ? { ca } : {}) }, response => {
+      response.on('error', fail);
+      const status = response.statusCode;
+      response.destroy();
+      if (status >= 200 && status < 300) settle(true);
+      else fail(Object.assign(new Error('HTTP health response unsuccessful'), { code: 'HTTP_' + status }));
+    });
+    request.on('error', fail);
+    request.end();
+  });
+}
 // Each cloudflared's own metrics listener (--metrics 127.0.0.1:0 picks the port), as it announced it.
 const metricsAddresses = new WeakMap();
 
@@ -40,24 +82,9 @@ export class CloudflareTransport extends EventEmitter {
         return response.status === 200 ? true : response.status === 503 ? false : undefined;
       } catch { return undefined; }
     });
-    this.probe = probeImpl || (async (origin, signal) => {
-      const response = await fetch(origin + probePath, { signal, redirect: 'error' });
-      await response.body?.cancel();
-      if (!response.ok) throw Object.assign(new Error('HTTP health response unsuccessful'), { code: 'HTTP_' + response.status });
-      return true;
-    });
-    this.dnsProbe = dnsProbeImpl || (async (origin, signal) => {
-      // Quick Tunnel edge registration can precede DNS publication. Avoid an
-      // early OS lookup caching NXDOMAIN for the newly allocated hostname.
-      const name = new URL(origin).hostname;
-      const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=A', {
-        headers: { accept: 'application/dns-json' }, signal,
-      });
-      if (!response.ok) throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
-      const result = await response.json();
-      if (Number.isInteger(result.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
-      return result.Status === 0 && result.Answer?.some(answer => answer.type === 1 || answer.type === 28) === true;
-    });
+    this.probe = probeImpl || ((origin, signal) => httpsProbe(origin + probePath, { signal }));
+    // Quick Tunnel edge registration can precede DNS publication.
+    this.dnsProbe = dnsProbeImpl || (async (origin, signal) => (await cloudflareAddresses(new URL(origin).hostname, signal)).length > 0);
   }
   // A parent killed without its shutdown (SIGKILL, OOM, a Gateway outside systemd) leaves its cloudflared running,
   // still forwarding an old public address to this viewer port. Only a process whose command line proves it is

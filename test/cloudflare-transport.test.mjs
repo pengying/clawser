@@ -6,7 +6,9 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { CloudflareTransport } from '../src/cloudflare-transport.mjs';
+import https from 'node:https';
+import { execFileSync } from 'node:child_process';
+import { CloudflareTransport, httpsProbe } from '../src/cloudflare-transport.mjs';
 
 class Child extends EventEmitter {
   pid = 12345; exitCode = null; signalCode = null; stdout = new PassThrough(); stderr = new PassThrough();
@@ -64,6 +66,7 @@ test('native HTTP lookup is deferred until public DNS has a usable answer', asyn
   await transport.ensure(19410); assert.equal(httpChecks, 1);
 });
 
+function hasOpenssl() { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } }
 function registeredChild() {
   const child = new Child();
   setImmediate(() => child.stdout.write('https://fixture.trycloudflare.com\nRegistered tunnel connection\n'));
@@ -108,9 +111,85 @@ test('unexpected process exit during a health probe identifies process failure',
 });
 
 test('default HTTPS probe retains a failing HTTP status', async t => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('temporarily unavailable', { status: 503 }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 0, Answer: [{ type: 1, data: '198.51.100.7' }] }));
+  fakeHttps(t, 503);
   const transport = await setup(t, registeredChild, { startupTimeoutMs: 20, probeImpl: undefined });
   await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(https: HTTP_503\)/);
+});
+
+// A stand-in for https.request: it resolves the hostname with the request's own lookup and answers `status`.
+function fakeHttps(t, status = 200) {
+  const requests = [];
+  t.mock.method(https, 'request', (options, onResponse) => {
+    const request = new EventEmitter();
+    request.end = () => options.lookup(options.hostname, { all: true }, (error, addresses) => {
+      requests.push({ options, addresses });
+      if (error) { request.emit('error', error); return; }
+      const response = new PassThrough(); response.statusCode = status; onResponse(response); response.end();
+    });
+    request.destroy = () => {};
+    return request;
+  });
+  return requests;
+}
+
+test('HTTPS readiness connects to the address Cloudflare DNS gives while the system resolver still caches NXDOMAIN', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (/^https:\/\/cloudflare-dns\.com\/dns-query\?name=fixture\.trycloudflare\.com&type=A$/.test(url))
+      return Response.json({ Status: 0, Answer: [{ type: 5, data: 'edge.example.' }, { type: 1, data: '198.51.100.7' }] });
+    // The system resolver was asked before Cloudflare published the hostname, and keeps answering NXDOMAIN.
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) });
+  });
+  const requests = fakeHttps(t);
+  const transport = await setup(t, registeredChild, { startupTimeoutMs: 1000, probeImpl: undefined, dnsProbeImpl: undefined });
+  assert.equal(await transport.ensure(19410), 'https://fixture.trycloudflare.com');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.hostname, 'fixture.trycloudflare.com');
+  assert.equal(requests[0].options.path, '/browser/assets/probe.css');
+  assert.deepEqual(requests[0].addresses, [{ address: '198.51.100.7', family: 4 }]);
+  assert.notEqual(requests[0].options.rejectUnauthorized, false);
+});
+
+// A throwaway CA and a certificate it signed for fixture.trycloudflare.com, made with openssl.
+async function tlsFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-cloudflare-tls-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const openssl = (...args) => execFileSync('openssl', args, { cwd: dir, stdio: 'ignore' });
+  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=Clawser test CA', '-keyout', 'ca.key', '-out', 'ca.pem');
+  openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=fixture.trycloudflare.com', '-keyout', 'leaf.key', '-out', 'leaf.csr');
+  await writeFile(join(dir, 'san.ext'), 'subjectAltName=DNS:fixture.trycloudflare.com\n');
+  openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'san.ext', '-out', 'leaf.pem');
+  const [ca, key, cert] = await Promise.all(['ca.pem', 'leaf.key', 'leaf.pem'].map(name => readFile(join(dir, name))));
+  return { ca, key, cert };
+}
+
+test('HTTPS probe dials the resolved address but keeps the hostname for SNI, Host and certificate checks', { skip: !hasOpenssl() && 'openssl is not installed' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const seen = [];
+  const server = https.createServer({ key, cert }, (request, response) => {
+    seen.push({ host: request.headers.host, servername: request.socket.servername, path: request.url });
+    response.writeHead(request.url === '/browser/assets/probe.css' ? 200 : 404).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port, names = [];
+  const resolve = async name => { names.push(name); return ['127.0.0.1']; };
+  const signal = () => AbortSignal.timeout(5000);
+
+  assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), true);
+  assert.deepEqual(names, ['fixture.trycloudflare.com']);
+  assert.deepEqual(seen, [{ host: `fixture.trycloudflare.com:${port}`, servername: 'fixture.trycloudflare.com', path: '/browser/assets/probe.css' }]);
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/missing`, { signal: signal(), resolve, ca }), { code: 'HTTP_404' });
+  // The certificate is still verified: against the system CAs by default, and against the requested hostname.
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' });
+  await assert.rejects(httpsProbe(`https://other.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve: async () => [], ca }), { code: 'ENODATA' });
+  assert.equal(seen.length, 2);
+});
+
+test('default HTTPS probe reports NXDOMAIN from Cloudflare DNS', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 3 }));
+  await assert.rejects(httpsProbe('https://fixture.trycloudflare.com/browser/assets/probe.css', { signal: AbortSignal.timeout(1000) }), { code: 'DNS_STATUS_3' });
 });
 
 test('default DNS probe retains NXDOMAIN and never starts HTTPS', async t => {
@@ -147,12 +226,12 @@ test('configured 90-second startup survives a 60-second negative TTL after alloc
 });
 
 test('readiness keeps desktop default and supports only the harmless existing-browser asset', async t => {
-  const paths = [];
-  t.mock.method(globalThis, 'fetch', async url => { paths.push(new URL(url).pathname); return { ok: true, body: { async cancel() {} } }; });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 0, Answer: [{ type: 1, data: '198.51.100.7' }] }));
+  const requests = fakeHttps(t);
   const options = { binaryPath: '/fixture/cloudflared', stateDir: '/fixture/state' };
   await new CloudflareTransport(options).probe('https://fixture.trycloudflare.com', AbortSignal.timeout(1000));
   await new CloudflareTransport({ ...options, probePath: '/assets/style.css' }).probe('https://fixture.trycloudflare.com', AbortSignal.timeout(1000));
-  assert.deepEqual(paths, ['/browser/assets/probe.css', '/assets/style.css']);
+  assert.deepEqual(requests.map(request => request.options.path), ['/browser/assets/probe.css', '/assets/style.css']);
   for (const probePath of ['/json/version', '//evil.example/', '/s/token/']) assert.throws(() => new CloudflareTransport({ ...options, probePath }), /readiness/);
 });
 

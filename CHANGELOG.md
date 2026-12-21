@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Creating a link no longer fails for good with `https: ENOTFOUND` or `https: TIMEOUT` once Cloudflare has dropped the always-on quick tunnel. Cloudflare can delete a quick tunnel while its cloudflared keeps running: the hostname stops resolving and every reconnection is refused, but the process never exits, so the controller kept handing out the dead address until it restarted. Before reusing a warm tunnel, the transport now asks cloudflared's own `/ready` endpoint, and for a tunnel older than two minutes also public DNS. A tunnel with no edge connection for 5 seconds, or whose hostname no longer exists, is stopped and reported as a tunnel outage, and the link gets a new tunnel. When readiness cannot be read, the tunnel is kept as before.
+- Creating a link no longer fails with `https: ENOTFOUND` when the host's own DNS resolver is slower than Cloudflare's to learn a new tunnel address. Clawser already waited for Cloudflare's DNS to know the new hostname, but then fetched the readiness check through the system resolver. A resolver asked in the 10 to 25 seconds before it learns a new name, such as a home router or Pi-hole, caches the miss for a minute, so every retry got the cached miss until the startup limit. The HTTPS check now connects to the address Cloudflare's DNS gives. The hostname is still the TLS server name and `Host`, and the certificate is checked against it as before.
 
 ## 1.1.3
 
