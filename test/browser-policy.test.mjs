@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as policyModule from '../src/browser-policy.mjs';
 
-const currentConfig = () => ({ browser: { defaultProfile: 'daily', profiles: {
+const currentConfig = () => ({ commands: { ownerAllowFrom: ['telegram:6630894248', 'whatsapp:+16502841993'] }, browser: { defaultProfile: 'daily', profiles: {
   daily: { cdpUrl: 'http://127.0.0.1:9222', attachOnly: true },
   other: { cdpUrl: 'http://127.0.0.1:9223', attachOnly: true },
 } } });
@@ -183,90 +183,80 @@ test('prepared browser settings retain only the selected binding inputs, excludi
   assert.equal(prepared.config.browser.profiles.daily.cdpUrl, 'http://127.0.0.1:9222');
 });
 
-// A background exec started in the owner's DM finishes, and its completion starts a new turn in that DM. The
-// host marks such a turn trigger "event", names no sender, and lists the runs that started the commands it
-// continues in execRequestOwners.
-const ownerDm = 'agent:main:telegram:direct:6630894248';
-const ownerTurn = (overrides = {}) => ({ sessionKey: ownerDm, sessionId: 'dm-incarnation', runId: 'owner-run', toolCallId: 'exec-call', requester: { senderIsOwner: true, senderId: '6630894248', channel: 'telegram' }, ...overrides });
-const completionTurn = (overrides = {}) => ({ sessionKey: ownerDm, sessionId: 'dm-incarnation', runId: 'event-run', toolCallId: 'browser-call', trigger: 'event', requester: { senderIsOwner: true, channel: 'internal' },
-  execRequestOwners: [{ runId: 'owner-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }], ...overrides });
-const execCall = { toolName: 'exec', params: { command: 'sleep 60', background: true } };
+// A background exec started in the owner's DM finishes, and its completion starts a turn there. OpenClaw marks it
+// trigger "event", binds the owner's authority from the command's own requester, and names no sender ID. The shape
+// below is what the Telegram DM thread of a configured owner gets.
+const ownerDm = 'agent:main:telegram:direct:6630894248:thread:6630894248:17619';
+const ownerEvent = (overrides = {}) => ({ sessionKey: ownerDm, sessionId: 'dm-incarnation', runId: 'event-run', toolCallId: 'browser-call', trigger: 'event',
+  requester: { channel: 'telegram', accountId: 'default', senderIsOwner: true }, ...overrides });
 
-test('a background exec completion continuing the owner\'s own DM turn may use the browser', () => {
+test('a turn OpenClaw starts for the owner in the owner\'s own DM may use the browser', () => {
   const f = fixture();
-  assert.equal(f.policy.evaluate(execCall, ownerTurn()), undefined);
-  for (const requester of [{ senderIsOwner: true, channel: 'internal' }, { channel: 'internal' }, undefined]) {
-    const decision = f.policy.evaluate(event(), completionTurn({ requester }));
-    assert.equal(decision, undefined, JSON.stringify(requester));
-  }
+  for (const sessionKey of [ownerDm, 'agent:main:telegram:direct:6630894248', 'agent:other:whatsapp:direct:+16502841993', 'agent:main:telegram:dm:6630894248'])
+    assert.equal(f.policy.evaluate(event(), ownerEvent({ sessionKey })), undefined, sessionKey);
+  for (const extra of [{ execRequestOwners: [{ runId: 'owner-run' }] }, { requester: { channel: 'internal', senderIsOwner: true } }, { channelId: 'telegram' }])
+    assert.equal(f.policy.evaluate(event(), ownerEvent(extra)), undefined, JSON.stringify(extra));
+  for (const toolName of ['node_browser_1', 'tools.browser', 'browser_2']) assert.equal(f.policy.evaluate({ ...event(), toolName }, ownerEvent()), undefined);
   // An omitted target is pinned to the host as for any owner turn, and routing stays confined.
-  assert.deepEqual(f.policy.evaluate({ toolName: 'browser', params: { action: 'tabs' } }, completionTurn()), { params: { action: 'tabs', target: 'host' } });
-  for (const params of [{ target: 'node' }, { profile: 'other' }, { cdpUrl: 'http://localhost:9999' }, { action: 'start' }]) assert.equal(f.policy.evaluate(event(params), completionTurn())?.allow, false, JSON.stringify(params));
-  // The main session, used by the owner's own webchat, works the same way.
-  const main = { sessionKey: 'agent:main:main', sessionId: 'main-incarnation' };
-  assert.equal(f.policy.evaluate(execCall, ownerTurn({ ...main, runId: 'main-run' })), undefined);
-  assert.equal(f.policy.evaluate(event(), completionTurn({ ...main, execRequestOwners: [{ runId: 'main-run', ...main }] })), undefined);
+  assert.deepEqual(f.policy.evaluate({ toolName: 'browser', params: { action: 'tabs' } }, ownerEvent()), { params: { action: 'tabs', target: 'host' } });
+  for (const params of [{ target: 'node' }, { profile: 'other' }, { cdpUrl: 'http://localhost:9999' }, { action: 'start' }]) assert.equal(f.policy.evaluate(event(params), ownerEvent())?.allow, false, JSON.stringify(params));
 });
 
-test('a completion turn that itself started a background exec passes the continuation on', () => {
-  const f = fixture();
-  f.policy.evaluate(execCall, ownerTurn());
-  assert.equal(f.policy.evaluate(execCall, completionTurn()), undefined);
-  const next = completionTurn({ runId: 'second-event-run', execRequestOwners: [{ runId: 'event-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }] });
-  assert.equal(f.policy.evaluate(event(), next), undefined);
+test('an owner event turn keeps the availability and configuration checks', () => {
+  const f = fixture(); f.available = false;
+  assert.equal(f.policy.evaluate(event(), ownerEvent()).allow, false);
+  f.available = true; f.config.browser.defaultProfile = 'other';
+  assert.equal(f.policy.evaluate(event(), ownerEvent()).allow, false); assert.equal(f.drift, 1);
 });
 
-test('a completion in a group chat is still refused, even one the owner started there', () => {
+test('an event turn in a group chat is still refused, even one the owner may use the browser in', () => {
   const f = fixture(), group = 'agent:main:googlechat:group:spaces/demo';
-  assert.equal(f.policy.evaluate(execCall, ownerTurn({ sessionKey: group })), undefined);
-  assert.equal(f.policy.evaluate(event(), ownerTurn({ sessionKey: group })), undefined, 'the owner\'s own group turn keeps its access');
-  const decision = f.policy.evaluate(event(), completionTurn({ sessionKey: group, execRequestOwners: [{ runId: 'owner-run', sessionKey: group, sessionId: 'dm-incarnation' }] }));
-  assert.equal(decision?.allow, false); assert.match(decision.reason, /owner/i);
-  for (const sessionKey of ['agent:main:whatsapp:group:1@g.us', 'agent:main:slack:channel:c1'])
-    assert.equal(f.policy.evaluate(event(), completionTurn({ sessionKey, execRequestOwners: [{ runId: 'owner-run', sessionKey, sessionId: 'dm-incarnation' }] }))?.allow, false, sessionKey);
+  assert.equal(f.policy.evaluate(event(), { ...identity(), sessionKey: group }), undefined, 'the owner\'s own group turn keeps its access');
+  for (const sessionKey of [group, 'agent:main:whatsapp:group:1@g.us', 'agent:main:slack:channel:c1', 'agent:main:telegram:group:6630894248'])
+    assert.equal(f.policy.evaluate(event(), ownerEvent({ sessionKey }))?.allow, false, sessionKey);
 });
 
-test('a completion is refused when another person started the command or sends the turn', () => {
-  const f = fixture(), stranger = 'agent:main:telegram:direct:999';
-  // Someone else's DM: their exec call is not an owner run, so its completion continues nobody's verified work.
-  assert.equal(f.policy.evaluate(execCall, ownerTurn({ sessionKey: stranger, runId: 'stranger-run', requester: { senderIsOwner: false, senderId: '999', channel: 'telegram' } })), undefined, 'non-browser tools are not this policy\'s to refuse');
-  assert.equal(f.policy.evaluate(event(), completionTurn({ sessionKey: stranger, execRequestOwners: [{ runId: 'stranger-run', sessionKey: stranger, sessionId: 'dm-incarnation' }] }))?.allow, false);
-  // An owner run in the owner's DM, continued by a turn that names a different, non-owner sender.
-  f.policy.evaluate(execCall, ownerTurn());
-  for (const requester of [{ senderIsOwner: false, senderId: '999', channel: 'telegram' }, { senderId: '999', channel: 'telegram' }, { senderIsOwner: false, channel: 'internal' }])
-    assert.equal(f.policy.evaluate(event(), completionTurn({ requester }))?.allow, false, JSON.stringify(requester));
-});
-
-test('a turn without provenance tied to an owner run in this DM is refused', () => {
+test('an event turn is refused in someone else\'s DM or when it names another sender', () => {
   const f = fixture();
-  f.policy.evaluate(execCall, ownerTurn());
-  // An owner run recorded in another DM does not vouch for this one.
-  f.policy.evaluate(execCall, ownerTurn({ sessionKey: 'agent:main:whatsapp:direct:+16502841993', runId: 'whatsapp-run' }));
-  const denied = (overrides, label) => assert.equal(f.policy.evaluate(event(), completionTurn(overrides))?.allow, false, label);
-  for (const execRequestOwners of [undefined, null, [], {}, 'owner-run', [null], [{}], [{ runId: '' }],
-    [{ runId: 'unknown-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }],
-    [{ runId: 'owner-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }, { runId: 'unknown-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }],
-    [{ runId: 'owner-run', sessionKey: 'agent:main:telegram:direct:999', sessionId: 'dm-incarnation' }],
-    [{ runId: 'owner-run', sessionKey: ownerDm }],
-    [{ runId: 'owner-run', sessionKey: ownerDm, sessionId: 'other-incarnation' }],
-    [{ runId: 'whatsapp-run', sessionKey: 'agent:main:whatsapp:direct:+16502841993', sessionId: 'dm-incarnation' }],
-    [{ runId: 'whatsapp-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }]]) denied({ execRequestOwners }, JSON.stringify(execRequestOwners));
+  for (const sessionKey of ['agent:main:telegram:direct:999', 'agent:main:telegram:direct:999:thread:999:1', 'agent:main:whatsapp:direct:6630894248', 'agent:main:googlechat:direct:6630894248', 'agent:main:telegram:direct:66308942480', 'agent:main:telegram:direct:*'])
+    assert.equal(f.policy.evaluate(event(), ownerEvent({ sessionKey }))?.allow, false, sessionKey);
+  for (const requester of [{ channel: 'telegram', senderIsOwner: false }, { channel: 'telegram', senderId: '999' }, { channel: 'telegram', senderIsOwner: false, senderId: '999' },
+    { channel: 'telegram', senderIsOwner: true, senderId: '' }, { channel: 'telegram', senderIsOwner: true, senderId: undefined }, { channel: 'telegram', senderIsOwner: true, senderId: null }])
+    assert.equal(f.policy.evaluate(event(), ownerEvent({ requester }))?.allow, false, JSON.stringify(requester));
+});
+
+test('an event turn without host owner provenance tied to the owner\'s DM is refused', () => {
+  const f = fixture();
+  const denied = (overrides, label) => assert.equal(f.policy.evaluate(event(), ownerEvent(overrides))?.allow, false, label);
   for (const trigger of [undefined, 'user', 'cron', 'heartbeat', 'memory', 'Event']) denied({ trigger }, String(trigger));
+  for (const requester of [undefined, null, 'owner', {}, { channel: 'telegram' }, { channel: 'telegram', senderIsOwner: 'true' }, { channel: 'telegram', senderIsOwner: 1 }, { senderIsOwner: true }, { channel: ' ', senderIsOwner: true }])
+    denied({ requester }, JSON.stringify(requester));
   for (const field of ['sessionKey', 'sessionId', 'runId', 'toolCallId']) denied({ [field]: undefined }, field);
-  denied({ sessionId: 'new-incarnation' }, 'a reset session');
-  denied({ runId: 'owner-run' }, 'a turn claiming to be the run it continues');
-  for (const sessionKey of ['agent:main:cron:job', 'agent:main:subagent:child', 'agent:main:telegram:direct:6630894248:subagent:x', 'agent:main:hook:inbox'])
-    denied({ sessionKey, execRequestOwners: [{ runId: 'owner-run', sessionKey, sessionId: 'dm-incarnation' }] }, sessionKey);
-  // Owner runs are remembered by the policy that saw them; a reloaded plugin starts with none and refuses.
-  const reloaded = fixture();
-  assert.equal(reloaded.policy.evaluate(event(), completionTurn())?.allow, false);
+  for (const sessionKey of ['agent:main:main', 'agent:main:telegram:direct:6630894248:subagent:x', 'agent:main:cron:job', 'agent:main:subagent:child', 'agent:main:hook:inbox', 'agent:main:telegram:direct:6630894248:cron:x', 'agent:main:telegram:direct:6630894248\n', ' agent:main:telegram:direct:6630894248'])
+    denied({ sessionKey }, sessionKey);
+  // The owner list comes from the current config; without it, or with only a wildcard, nobody's DM qualifies.
+  for (const commands of [undefined, {}, { ownerAllowFrom: [] }, { ownerAllowFrom: ['*'] }, { ownerAllowFrom: 'telegram:6630894248' }, { ownerAllowFrom: ['6630894248'] }, { ownerAllowFrom: ['telegram:*'] }]) {
+    f.config.commands = commands; denied({}, JSON.stringify(commands));
+  }
+  f.config = currentConfig();
+  f.api.runtime.config.current = () => { throw new Error('offline'); };
+  denied({}, 'unreadable config');
 });
 
-test('a refused owner turn does not vouch for its completions', () => {
+test('a refused call is logged by the shape of its host context, without identifiers', () => {
+  const f = fixture(), lines = [];
+  f.api.logger = { info: line => lines.push(line) };
+  f.policy.evaluate(event(), ownerEvent({ sessionKey: 'agent:main:telegram:direct:999', requester: { channel: 'telegram', senderIsOwner: false }, execRequestOwners: [{ runId: 'owner-run' }] }));
+  f.policy.evaluate(event(), { ...ownerEvent({ trigger: 'Ev\nil' }), runId: undefined });
+  assert.equal(f.policy.evaluate(event(), ownerEvent()), undefined);
+  assert.equal(lines.length, 2);
+  assert.deepEqual(JSON.parse(lines[0].slice(lines[0].indexOf('{'))), { trigger: 'event', senderIsOwner: false, senderId: 'absent', channel: true, execRequestOwners: 1, session: 'direct', missing: [] });
+  assert.deepEqual(JSON.parse(lines[1].slice(lines[1].indexOf('{'))), { trigger: 'other', senderIsOwner: true, senderId: 'absent', channel: true, execRequestOwners: 0, session: 'direct', missing: ['runId'] });
+  for (const line of lines) assert.doesNotMatch(line, /999|6630894248|owner-run|event-run|dm-incarnation/);
+});
+
+test('non-browser tools are never refused or broken by malformed host context', () => {
   const f = fixture();
-  // Incomplete identity: no sender ID outside the administrative main shape.
-  f.policy.evaluate(execCall, ownerTurn({ requester: { senderIsOwner: true, channel: 'telegram' } }));
-  f.policy.evaluate(execCall, ownerTurn({ runId: 'no-call-run', toolCallId: undefined }));
-  assert.equal(f.policy.evaluate(event(), completionTurn())?.allow, false);
-  assert.equal(f.policy.evaluate(event(), completionTurn({ execRequestOwners: [{ runId: 'no-call-run', sessionKey: ownerDm, sessionId: 'dm-incarnation' }] }))?.allow, false);
+  for (const ctx of [undefined, null, {}, { requester: null }, { requester: 'x', trigger: 'event' }, ownerEvent({ execRequestOwners: [null, 1] })])
+    for (const toolName of ['exec', 'read', 'browser_handoff']) assert.equal(f.policy.evaluate({ toolName, params: {} }, ctx), undefined);
 });

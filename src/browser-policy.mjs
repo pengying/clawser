@@ -103,39 +103,39 @@ export function assertBrowserRoute(event, state) {
   return profile;
 }
 
-// The owner's private conversations: the main session and per-peer direct sessions, never groups or channels.
-const privateSession = key => authorizedSession(key, []) && !/:group:|:channel:/i.test(key);
-const OWNER_RUN_LIMIT = 1024;
-
-// A background exec finishing starts a new turn in the session that ran it. That turn names no sender, but the host
-// lists the runs that started the commands it continues in execRequestOwners, which no client, model or message can
-// set. Such a turn continues the owner's own work only when it runs in a private session and every run it continues
-// is one this policy saw pass the full owner check, or pass this check, in that same session and incarnation.
-// Subagent and ACP completions, cron and heartbeat turns carry no comparable host record and stay refused.
-function continuesOwnerRun(ctx, ownerRuns) {
-  const requester = ctx.requester, owners = ctx.execRequestOwners;
-  if (ctx.trigger !== 'event' || ![ctx.sessionKey, ctx.sessionId, ctx.runId, ctx.toolCallId].every(nonempty) || !privateSession(ctx.sessionKey)) return false;
-  if (requester?.senderIsOwner === false || (nonempty(requester?.senderId) && requester.senderIsOwner !== true)) return false;
-  return Array.isArray(owners) && owners.length > 0 && owners.every(owner => {
-    const run = nonempty(owner?.runId) && owner.runId !== ctx.runId ? ownerRuns.get(owner.runId) : undefined;
-    return run !== undefined && owner.sessionKey === ctx.sessionKey && owner.sessionId === ctx.sessionId &&
-      run.sessionKey === ctx.sessionKey && run.sessionId === ctx.sessionId;
+// A finished background exec, a tool handoff and other host events start a turn (trigger "event") with no sender ID.
+// OpenClaw decides itself whether such a turn carries the owner's authority, from the owner's own earlier command or
+// operator session, and says so with requester.senderIsOwner. That turn may use the browser only in a direct
+// conversation whose channel and peer the current config names exactly in commands.ownerAllowFrom: the owner's own
+// DM, and its threads. The main session is excluded because every DM shares it under OpenClaw's default dmScope.
+// Groups, other people's DMs, cron and subagent turns, and a turn naming any sender ID stay refused.
+const ownerDirectPeer = key => typeof key === 'string' && authorizedSession(key, []) ? key.match(/^agent:[^:]+:([a-z0-9_-]+):(?:direct|dm):([^:\s]+)(?::thread:[^\s]+)?$/) : null;
+function ownerDirectEventTurn(ctx, config) {
+  const requester = ctx.requester;
+  if (ctx.trigger !== 'event' || !requester || typeof requester !== 'object' || requester.senderIsOwner !== true || 'senderId' in requester ||
+      ![requester.channel, ctx.sessionKey, ctx.sessionId, ctx.runId, ctx.toolCallId].every(nonempty)) return false;
+  const peer = ownerDirectPeer(ctx.sessionKey), owners = config?.commands?.ownerAllowFrom;
+  return Boolean(peer) && Array.isArray(owners) && owners.includes(peer[1] + ':' + peer[2]);
+}
+// What a refused call's host context looked like, without any identifier, so a refusal can be traced in the log.
+function refusalShape(ctx) {
+  const requester = ctx?.requester, key = ctx?.sessionKey;
+  return JSON.stringify({
+    trigger: typeof ctx?.trigger === 'string' ? (/^[a-z_]{1,24}$/.test(ctx.trigger) ? ctx.trigger : 'other') : typeof ctx?.trigger,
+    senderIsOwner: typeof requester?.senderIsOwner === 'boolean' ? requester.senderIsOwner : typeof requester?.senderIsOwner,
+    senderId: requester && typeof requester === 'object' && 'senderId' in requester ? (nonempty(requester.senderId) ? 'present' : 'malformed') : 'absent',
+    channel: nonempty(requester?.channel), execRequestOwners: Array.isArray(ctx?.execRequestOwners) ? ctx.execRequestOwners.length : 0,
+    session: typeof key !== 'string' ? 'absent' : /:(?:group|channel):/i.test(key) ? 'group' : /^agent:[^:]+:main$/i.test(key) ? 'main' : ownerDirectPeer(key) ? 'direct' : 'other',
+    missing: ['sessionKey', 'sessionId', 'runId', 'toolCallId'].filter(field => !nonempty(ctx?.[field])),
   });
 }
 
 export function createBrowserAccessPolicy({ api, binding, assertAvailable }) {
-  // Runs that passed an owner check in a private session, by run ID. Kept per policy generation in memory only, so a
-  // reloaded plugin or restarted Gateway refuses completions of commands started before it.
-  const ownerRuns = new Map();
-  const rememberOwnerRun = ctx => {
-    if (!privateSession(ctx.sessionKey) || ownerRuns.has(ctx.runId)) return;
-    ownerRuns.set(ctx.runId, { sessionKey: ctx.sessionKey, sessionId: ctx.sessionId });
-    if (ownerRuns.size > OWNER_RUN_LIMIT) ownerRuns.delete(ownerRuns.keys().next().value);
-  };
   return {
     id: 'clawser-browser-access',
     description: 'Verified native owner turns only, confined to the pinned existing host browser and handoff automation fence',
     evaluate(event, ctx) {
+      if (!browserTool(event.toolName)) return;
       const requester = ctx?.requester;
       // Native administrative HTTP turns carry authenticated operator authority
       // without a person-level sender ID. Confine that shape to canonical main
@@ -145,12 +145,14 @@ export function createBrowserAccessPolicy({ api, binding, assertAvailable }) {
         (!('channelId' in ctx) || ctx.channelId === 'webchat');
       const verifiedOwner = requester?.senderIsOwner === true && [requester.channel, ctx.sessionKey, ctx.sessionId, ctx.runId, ctx.toolCallId].every(nonempty) &&
         (nonempty(requester.senderId) || administrativeMain) && authorizedSession(ctx.sessionKey, api.pluginConfig?.ownerGroupSessions);
-      // Every tool call is seen here, so the owner's exec call is recorded before its completion arrives.
-      const continuation = !verifiedOwner && ctx && typeof ctx === 'object' && continuesOwnerRun(ctx, ownerRuns);
-      if (verifiedOwner || continuation) rememberOwnerRun(ctx);
-      if (!browserTool(event.toolName)) return;
-      if (!verifiedOwner && !continuation)
+      let ownerEvent = false;
+      if (!verifiedOwner && ctx && typeof ctx === 'object') {
+        try { ownerEvent = ownerDirectEventTurn(ctx, api.runtime?.config?.current?.()); } catch { ownerEvent = false; }
+      }
+      if (!verifiedOwner && !ownerEvent) {
+        api.logger?.info?.('Browser Handoff refused a browser call outside a verified owner turn: ' + refusalShape(ctx));
         return { allow: false, reason: 'Verified owner browser access requires a complete current native invocation in an authorized conversation' };
+      }
       // OpenClaw's browser tool defaults an omitted target to the host, and
       // agents follow that guidance. Pin the omission instead of refusing it.
       const params = event.params?.target === undefined ? { ...event.params, target: 'host' } : event.params;
