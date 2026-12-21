@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
+import https from 'node:https';
+import { isIPv4, isIPv6 } from 'node:net';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const safeErrorCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EISDIR', 'ENOENT', 'EMFILE', 'ENFILE', 'EDQUOT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
+const safeErrorCodes = new Set(['ENOTFOUND', 'ENODATA', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES', 'EPERM', 'ENOSPC', 'EROFS', 'EISDIR', 'ENOENT', 'EMFILE', 'ENFILE', 'EDQUOT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
 function safeErrorCode(error, fallback) {
   // Raw messages/causes may contain the temporary hostname, paths or URLs.
   for (let current = error, depth = 0; current && depth < 4; current = current.cause, depth++) {
@@ -19,33 +21,90 @@ function processCode(child) { return Number.isInteger(child.exitCode) ? 'EXIT_' 
 const CONFIG_NAME = 'quick-tunnel.yml', PID_NAME = 'cloudflared.pid', RECEIPT_NAME = 'transport.json';
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
+// Cloudflare's own resolver knows a new quick-tunnel hostname 10 to 25 seconds before most others, and a resolver
+// asked in that gap caches NXDOMAIN for it, so asking the system resolver could fail every check until the deadline.
+// Both readiness checks therefore ask Cloudflare's DNS directly. Answers the record's addresses, none while the name
+// has none yet, and throws DNS_STATUS_<rcode> for an error answer (3 is NXDOMAIN).
+export async function cloudflareAddresses(name, signal, type = 'A') {
+  const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=' + type, {
+    headers: { accept: 'application/dns-json' }, signal, redirect: 'error',
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
+  }
+  const result = await response.json();
+  if (Number.isInteger(result?.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
+  if (result?.Status !== 0 || !Array.isArray(result.Answer)) return [];
+  const [record, valid] = type === 'AAAA' ? [28, isIPv6] : [1, isIPv4];
+  return result.Answer.filter(answer => answer?.type === record && valid(answer.data)).map(answer => answer.data);
+}
+// IPv4 addresses first, then IPv6. A failed A query fails the lookup; the AAAA query can only add addresses.
+async function cloudflareLookup(name, signal) {
+  const [v4, v6] = await Promise.allSettled([cloudflareAddresses(name, signal, 'A'), cloudflareAddresses(name, signal, 'AAAA')]);
+  if (v4.status === 'rejected') throw v4.reason;
+  return [...v4.value, ...(v6.status === 'fulfilled' ? v6.value : [])];
+}
+// GETs `url` and answers true for a 2xx status. Only the connection's address comes from `resolve`; the hostname
+// stays the TLS server name and Host header, and the certificate is verified against it and the system CAs as usual
+// (`ca` is for tests).
+export function httpsProbe(url, { signal, resolve = cloudflareLookup, ca } = {}) {
+  return new Promise((settle, fail) => {
+    signal?.throwIfAborted();
+    const target = new URL(url);
+    if (target.protocol !== 'https:') throw new Error('Readiness probe requires HTTPS');
+    // Called back on a later tick, as dns.lookup does, so a throwing callback is never called twice.
+    const lookup = (hostname, options, callback) => {
+      resolve(hostname, signal).then(addresses => {
+        if (!addresses.length) throw Object.assign(new Error('DNS response has no address'), { code: 'ENODATA' });
+        return addresses.map(address => ({ address, family: isIPv6(address) ? 6 : 4 }));
+      }).then(
+        entries => process.nextTick(() => options?.all ? callback(null, entries) : callback(null, entries[0].address, entries[0].family)),
+        error => process.nextTick(() => callback(error)),
+      );
+    };
+    // https.request reports an aborted signal as its own AbortError; report the signal's reason, so a timeout
+    // reads as TIMEOUT rather than ABORTED.
+    const failed = error => fail(signal?.aborted ? signal.reason : error);
+    const request = https.request({ hostname: target.hostname, port: target.port || 443, path: target.pathname + target.search, method: 'GET', lookup, agent: false, signal, ...(ca ? { ca } : {}) }, response => {
+      response.on('error', failed);
+      const status = response.statusCode;
+      if (status >= 200 && status < 300) settle(true);
+      else fail(Object.assign(new Error('HTTP health response unsuccessful'), { code: 'HTTP_' + status }));
+      response.destroy();
+    });
+    request.on('error', failed);
+    // A request can also end with neither, for example on a 101 response nobody upgrades.
+    request.on('close', () => failed(Object.assign(new Error('Connection closed without a response'), { code: 'ECONNRESET' })));
+    request.end();
+  });
+}
+
+// Each cloudflared's own metrics listener (--metrics 127.0.0.1:0 picks the port), as it announced it.
+const metricsAddresses = new WeakMap();
+
 // Transport routing only. The viewer gateway remains responsible for auth.
 export class CloudflareTransport extends EventEmitter {
-  constructor({ binaryPath, stateDir, startupTimeoutMs = 60_000, retryDelaysMs = [5000, 10_000, 20_000], minAttemptMs = 15_000, spawnImpl = spawn, probeImpl, dnsProbeImpl, probePath = '/browser/assets/probe.css', procRoot = '/proc', killImpl = (pid, signal) => process.kill(pid, signal) } = {}) {
+  constructor({ binaryPath, stateDir, startupTimeoutMs = 60_000, retryDelaysMs = [5000, 10_000, 20_000], minAttemptMs = 15_000, spawnImpl = spawn, probeImpl, dnsProbeImpl, probePath = '/browser/assets/probe.css', procRoot = '/proc', killImpl = (pid, signal) => process.kill(pid, signal), readyImpl, readyGraceMs = 5000, staleDnsAfterMs = 120_000, now = Date.now } = {}) {
     super();
     if (!isAbsolute(binaryPath || '') || !isAbsolute(stateDir || '')) throw new Error('Cloudflare transport requires absolute binary/state paths');
     if (!['/browser/assets/probe.css', '/assets/style.css'].includes(probePath)) throw new Error('Invalid public transport readiness asset');
     if (!Array.isArray(retryDelaysMs) || !retryDelaysMs.every(ms => Number.isInteger(ms) && ms >= 0)) throw new Error('Invalid Cloudflare retry delays');
     if (!Number.isInteger(minAttemptMs) || minAttemptMs < 0) throw new Error('Invalid Cloudflare attempt time');
-    Object.assign(this, { binaryPath, stateDir, startupTimeoutMs, retryDelaysMs, minAttemptMs, spawnImpl, procRoot, killImpl, stops: 0 });
-    this.probe = probeImpl || (async (origin, signal) => {
-      const response = await fetch(origin + probePath, { signal, redirect: 'error' });
-      await response.body?.cancel();
-      if (!response.ok) throw Object.assign(new Error('HTTP health response unsuccessful'), { code: 'HTTP_' + response.status });
-      return true;
+    if (![readyGraceMs, staleDnsAfterMs].every(ms => Number.isInteger(ms) && ms >= 0)) throw new Error('Invalid Cloudflare readiness timing');
+    Object.assign(this, { binaryPath, stateDir, startupTimeoutMs, retryDelaysMs, minAttemptMs, spawnImpl, procRoot, killImpl, readyGraceMs, staleDnsAfterMs, now, stops: 0 });
+    // cloudflared answers /ready with 200 while at least one edge connection is registered and 503 while none is.
+    // Anything else, or no answer, leaves readiness unknown.
+    this.readyCheck = readyImpl || (async (address, signal) => {
+      try {
+        const response = await fetch('http://' + address + '/ready', { signal, redirect: 'error' });
+        await response.body?.cancel();
+        return response.status === 200 ? true : response.status === 503 ? false : undefined;
+      } catch { return undefined; }
     });
-    this.dnsProbe = dnsProbeImpl || (async (origin, signal) => {
-      // Quick Tunnel edge registration can precede DNS publication. Avoid an
-      // early OS lookup caching NXDOMAIN for the newly allocated hostname.
-      const name = new URL(origin).hostname;
-      const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=A', {
-        headers: { accept: 'application/dns-json' }, signal,
-      });
-      if (!response.ok) throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
-      const result = await response.json();
-      if (Number.isInteger(result.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
-      return result.Status === 0 && result.Answer?.some(answer => answer.type === 1 || answer.type === 28) === true;
-    });
+    this.probe = probeImpl || ((origin, signal) => httpsProbe(origin + probePath, { signal }));
+    // Quick Tunnel edge registration can precede DNS publication.
+    this.dnsProbe = dnsProbeImpl || (async (origin, signal) => (await cloudflareAddresses(new URL(origin).hostname, signal)).length > 0);
   }
   // A parent killed without its shutdown (SIGKILL, OOM, a Gateway outside systemd) leaves its cloudflared running,
   // still forwarding an old public address to this viewer port. Only a process whose command line proves it is
@@ -91,6 +150,13 @@ export class CloudflareTransport extends EventEmitter {
     if (this.port && this.port !== port) throw new Error('Cloudflare target cannot change');
     this.port = port;
     let origin;
+    if (this.origin && this.running) {
+      // A stop() or close() during the check ends this call; it must not start a tunnel they just let go.
+      const stops = this.stops;
+      await this.replaceIfLost();
+      if (this.closed) throw new Error('Cloudflare transport is closed');
+      if (this.stops !== stops) throw startupError('closed', 'ABORTED');
+    }
     if (this.origin && this.child?.exitCode === null && this.child?.signalCode === null) origin = this.origin;
     else if (this.opening) origin = await this.opening;
     else {
@@ -100,6 +166,36 @@ export class CloudflareTransport extends EventEmitter {
     }
     if (verify === 'https' && this.verified !== origin) await this.confirm(origin);
     return origin;
+  }
+  // Cloudflare can drop a quick tunnel while its cloudflared keeps running: the hostname stops resolving and every
+  // re-registration fails, but the process never exits, so a warm tunnel would hand out a dead address for good.
+  // Before a warm address is reused, a tunnel whose cloudflared reports no edge connection for readyGraceMs, or whose
+  // hostname public DNS no longer knows, is stopped. Its exit handler reports the outage as for any stopped tunnel,
+  // and the caller then starts a new one. Unknown readiness keeps the tunnel.
+  replaceIfLost() {
+    const child = this.child, origin = this.origin;
+    if (this.replacing?.child === child) return this.replacing.work;
+    const work = (async () => {
+      if (!await this.lost(child, origin) || this.closed || this.child !== child || this.origin !== origin) return;
+      await this.stopChild(child);
+    })().finally(() => { if (this.replacing?.work === work) this.replacing = undefined; });
+    this.replacing = { child, work };
+    return work;
+  }
+  async lost(child, origin) {
+    const address = metricsAddresses.get(child);
+    if (address) {
+      for (const deadline = this.now() + this.readyGraceMs; ;) {
+        const ready = await this.readyCheck(address, AbortSignal.timeout(2000)).catch(() => undefined);
+        if (ready !== false) break;
+        if (this.now() >= deadline) return true;
+        await delay(Math.max(1, Math.min(500, deadline - this.now())));
+      }
+    }
+    // A hostname only just published can still be negatively cached by the resolver that answers here.
+    if (this.now() - (this.originAt ?? this.now()) < this.staleDnsAfterMs) return false;
+    try { await this.dnsProbe(origin, AbortSignal.timeout(5000)); } catch (error) { return error?.code === 'DNS_STATUS_3'; }
+    return false;
   }
   // One HTTPS check per tunnel at a time, shared by every caller waiting for it.
   confirm(origin) {
@@ -177,6 +273,7 @@ export class CloudflareTransport extends EventEmitter {
       };
       const consume = async chunk => {
         output = (output + chunk.toString()).slice(-16_384);
+        if (!metricsAddresses.has(child)) { const address = output.match(/Starting metrics server on (127\.0\.0\.1:\d{1,5})\/metrics/)?.[1]; if (address) metricsAddresses.set(child, address); }
         origin ||= output.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/)?.[0];
         connected ||= output.includes('Registered tunnel connection');
         if (!origin || !connected || settled || this.closed || this.child !== child) return;
@@ -203,7 +300,7 @@ export class CloudflareTransport extends EventEmitter {
           stage = 'receipt'; lastCode = 'WRITE_FAILED';
           await writeFile(join(this.stateDir, RECEIPT_NAME), JSON.stringify({ pid: child.pid, origin, port: this.port, startedAt: Date.now() }) + '\n', { mode: 0o600 });
           if (this.closed || child.exitCode !== null || child.signalCode !== null) { stage = 'process'; lastCode = processCode(child); throw startupError(stage, lastCode); }
-          this.origin = origin; if (verify === 'https') this.verified = origin; resolve(origin);
+          this.origin = origin; this.originAt = this.now(); if (verify === 'https') this.verified = origin; resolve(origin);
         } catch (error) { reject(startupError(stage, safeErrorCode(error, lastCode))); }
       };
       child.stdout?.on('data', consume); child.stderr?.on('data', consume);

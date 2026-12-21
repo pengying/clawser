@@ -133,7 +133,10 @@ browser. It does not own the Chrome process and has no idle browser cleanup.
 ## Browser and handback boundaries
 
 Native trusted-tool policy restricts ordinary browser tools to verified owner
-invocations, `target="host"` and an allowed configured profile. Browser startup,
+invocations, `target="host"` and an allowed configured profile. A turn that
+continues a command, such as a finished `exec`, counts as the owner's only in a
+direct session and only when every run OpenClaw says it continues passed the
+owner check there. Browser startup,
 profile creation, sandbox/node routes and endpoint/MCP overrides are denied.
 Install, update and enable through OpenClaw’s native `--accept-capabilities` flow;
 never fabricate capability acknowledgement settings. Missing native APIs,

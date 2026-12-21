@@ -5,8 +5,12 @@ import { PassThrough } from 'node:stream';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { CloudflareTransport } from '../src/cloudflare-transport.mjs';
+import os, { tmpdir } from 'node:os';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
+import { CloudflareTransport, httpsProbe } from '../src/cloudflare-transport.mjs';
 
 class Child extends EventEmitter {
   pid = 12345; exitCode = null; signalCode = null; stdout = new PassThrough(); stderr = new PassThrough();
@@ -64,6 +68,8 @@ test('native HTTP lookup is deferred until public DNS has a usable answer', asyn
   await transport.ensure(19410); assert.equal(httpChecks, 1);
 });
 
+function hasOpenssl() { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } }
+function hasIPv6Loopback() { return os.networkInterfaces().lo?.some(address => address.family === 'IPv6' && address.address === '::1') === true; }
 function registeredChild() {
   const child = new Child();
   setImmediate(() => child.stdout.write('https://fixture.trycloudflare.com\nRegistered tunnel connection\n'));
@@ -108,9 +114,120 @@ test('unexpected process exit during a health probe identifies process failure',
 });
 
 test('default HTTPS probe retains a failing HTTP status', async t => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('temporarily unavailable', { status: 503 }));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 0, Answer: [{ type: 1, data: '198.51.100.7' }] }));
+  fakeHttps(t, 503);
   const transport = await setup(t, registeredChild, { startupTimeoutMs: 20, probeImpl: undefined });
   await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(https: HTTP_503\)/);
+});
+
+// A stand-in for https.request: it resolves the hostname with the request's own lookup and answers `status`.
+function fakeHttps(t, status = 200) {
+  const requests = [];
+  t.mock.method(https, 'request', (options, onResponse) => {
+    const request = new EventEmitter();
+    request.end = () => options.lookup(options.hostname, { all: true }, (error, addresses) => {
+      requests.push({ options, addresses });
+      if (error) { request.emit('error', error); return; }
+      const response = new PassThrough(); response.statusCode = status; onResponse(response); response.end();
+    });
+    request.destroy = () => {};
+    return request;
+  });
+  return requests;
+}
+
+test('HTTPS readiness connects to the address Cloudflare DNS gives while the system resolver still caches NXDOMAIN', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (/^https:\/\/cloudflare-dns\.com\/dns-query\?name=fixture\.trycloudflare\.com&type=A$/.test(url))
+      return Response.json({ Status: 0, Answer: [{ type: 5, data: 'edge.example.' }, { type: 1, data: '198.51.100.7' }] });
+    // The system resolver was asked before Cloudflare published the hostname, and keeps answering NXDOMAIN.
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) });
+  });
+  const requests = fakeHttps(t);
+  const transport = await setup(t, registeredChild, { startupTimeoutMs: 1000, probeImpl: undefined, dnsProbeImpl: undefined });
+  assert.equal(await transport.ensure(19410), 'https://fixture.trycloudflare.com');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.hostname, 'fixture.trycloudflare.com');
+  assert.equal(requests[0].options.path, '/browser/assets/probe.css');
+  assert.deepEqual(requests[0].addresses, [{ address: '198.51.100.7', family: 4 }]);
+  assert.notEqual(requests[0].options.rejectUnauthorized, false);
+});
+
+// A throwaway CA and a certificate it signed for fixture.trycloudflare.com, made with openssl.
+async function tlsFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-cloudflare-tls-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const openssl = (...args) => execFileSync('openssl', args, { cwd: dir, stdio: 'ignore' });
+  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=Clawser test CA', '-keyout', 'ca.key', '-out', 'ca.pem');
+  openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=fixture.trycloudflare.com', '-keyout', 'leaf.key', '-out', 'leaf.csr');
+  await writeFile(join(dir, 'san.ext'), 'subjectAltName=DNS:fixture.trycloudflare.com\n');
+  openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'san.ext', '-out', 'leaf.pem');
+  const [ca, key, cert] = await Promise.all(['ca.pem', 'leaf.key', 'leaf.pem'].map(name => readFile(join(dir, name))));
+  return { ca, key, cert };
+}
+
+test('HTTPS probe dials the resolved address but keeps the hostname for SNI, Host and certificate checks', { skip: !hasOpenssl() && 'openssl is not installed' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const seen = [];
+  const server = https.createServer({ key, cert }, (request, response) => {
+    seen.push({ host: request.headers.host, servername: request.socket.servername, path: request.url });
+    response.writeHead(request.url === '/browser/assets/probe.css' ? 200 : 404).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port, names = [];
+  const resolve = async name => { names.push(name); return ['127.0.0.1']; };
+  const signal = () => AbortSignal.timeout(5000);
+
+  assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), true);
+  assert.deepEqual(names, ['fixture.trycloudflare.com']);
+  assert.deepEqual(seen, [{ host: `fixture.trycloudflare.com:${port}`, servername: 'fixture.trycloudflare.com', path: '/browser/assets/probe.css' }]);
+  // Without family autoselection, Node asks the lookup for one address instead of all of them.
+  const autoSelect = net.getDefaultAutoSelectFamily();
+  net.setDefaultAutoSelectFamily(false);
+  try { assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), true); }
+  finally { net.setDefaultAutoSelectFamily(autoSelect); }
+  seen.pop(); names.pop();
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/missing`, { signal: signal(), resolve, ca }), { code: 'HTTP_404' });
+  // The certificate is still verified: against the system CAs by default, and against the requested hostname.
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' });
+  await assert.rejects(httpsProbe(`https://other.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve: async () => [], ca }), { code: 'ENODATA' });
+  assert.equal(seen.length, 2);
+});
+
+test('a stalled HTTPS probe fails as a timeout, not an abort', async t => {
+  // Accepts the connection and never answers the TLS handshake.
+  const sockets = new Set(), server = net.createServer(socket => sockets.add(socket));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { for (const socket of sockets) socket.destroy(); return new Promise(resolve => server.close(resolve)); });
+  const started = Date.now();
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(200), resolve: async () => ['127.0.0.1'] }),
+    error => { assert.equal(error.name, 'TimeoutError'); return true; });
+  assert.ok(Date.now() - started < 2000);
+  await assert.rejects(httpsProbe('https://fixture.trycloudflare.com/browser/assets/probe.css', { signal: AbortSignal.abort(), resolve: async () => assert.fail('no lookup after an abort') }), { name: 'AbortError' });
+});
+
+test('an HTTPS probe answered with a protocol switch fails instead of waiting forever', { skip: !hasOpenssl() && 'openssl is not installed' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const server = tls.createServer({ key, cert }, socket => socket.once('data', () => socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(3000), resolve: async () => ['127.0.0.1'], ca }), { code: 'ECONNRESET' });
+});
+
+test('an HTTPS probe reaches a tunnel Cloudflare DNS gives only an IPv6 address for', { skip: (!hasOpenssl() || !hasIPv6Loopback()) && 'needs openssl and IPv6 loopback' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const server = https.createServer({ key, cert }, (_request, response) => response.writeHead(200).end());
+  await new Promise(resolve => server.listen(0, '::1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.mock.method(globalThis, 'fetch', async url => Response.json(/type=AAAA$/.test(url) ? { Status: 0, Answer: [{ type: 28, data: '::1' }] } : { Status: 0, Answer: [] }));
+  assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(3000), ca }), true);
+});
+
+test('default HTTPS probe reports NXDOMAIN from Cloudflare DNS', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 3 }));
+  await assert.rejects(httpsProbe('https://fixture.trycloudflare.com/browser/assets/probe.css', { signal: AbortSignal.timeout(1000) }), { code: 'DNS_STATUS_3' });
 });
 
 test('default DNS probe retains NXDOMAIN and never starts HTTPS', async t => {
@@ -147,12 +264,12 @@ test('configured 90-second startup survives a 60-second negative TTL after alloc
 });
 
 test('readiness keeps desktop default and supports only the harmless existing-browser asset', async t => {
-  const paths = [];
-  t.mock.method(globalThis, 'fetch', async url => { paths.push(new URL(url).pathname); return { ok: true, body: { async cancel() {} } }; });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ Status: 0, Answer: [{ type: 1, data: '198.51.100.7' }] }));
+  const requests = fakeHttps(t);
   const options = { binaryPath: '/fixture/cloudflared', stateDir: '/fixture/state' };
   await new CloudflareTransport(options).probe('https://fixture.trycloudflare.com', AbortSignal.timeout(1000));
   await new CloudflareTransport({ ...options, probePath: '/assets/style.css' }).probe('https://fixture.trycloudflare.com', AbortSignal.timeout(1000));
-  assert.deepEqual(paths, ['/browser/assets/probe.css', '/assets/style.css']);
+  assert.deepEqual(requests.map(request => request.options.path), ['/browser/assets/probe.css', '/assets/style.css']);
   for (const probePath of ['/json/version', '//evil.example/', '/s/token/']) assert.throws(() => new CloudflareTransport({ ...options, probePath }), /readiness/);
 });
 
@@ -327,4 +444,115 @@ test('a link on a DNS-only tunnel whose asset never answers fails with the HTTPS
   const transport = await setup(t, () => registeringChild(), { startupTimeoutMs: 300, probeImpl: async () => false });
   await transport.ensure(19410, { verify: 'dns' });
   await assert.rejects(transport.ensure(19410), /Cloudflare startup failed \(https: HTTP_NOT_READY\)/);
+});
+
+// Cloudflare can drop a quick tunnel while its cloudflared keeps running (seen 2026-12-19: hostname NXDOMAIN,
+// /ready 503 with readyConnections 0, tens of thousands of failed re-registrations, process still alive).
+function numberedChild(spawned, metrics = '127.0.0.1:4000' + spawned) {
+  const child = new Child(); child.pid = 6000 + spawned;
+  setImmediate(() => child.stderr.write('INF Starting metrics server on ' + metrics + '/metrics\nhttps://fixture-' + spawned + '.trycloudflare.com\nRegistered tunnel connection\n'));
+  return child;
+}
+test('a warm tunnel whose cloudflared lost every connection is replaced before its address is handed out', async t => {
+  const children = [], asked = [];
+  const transport = await setup(t, () => { const child = numberedChild(children.length + 1); children.push(child); return child; }, {
+    readyGraceMs: 50, readyImpl: async address => { asked.push(address); return address !== '127.0.0.1:40001'; },
+  });
+  const failures = []; transport.on('failure', error => failures.push(error.message));
+  assert.equal(await transport.ensure(19410, { verify: 'dns' }), 'https://fixture-1.trycloudflare.com');
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com');
+  assert.equal(children.length, 2);
+  assert.equal(children[0].signalCode, 'SIGTERM');
+  assert.ok(asked.includes('127.0.0.1:40001'), 'asked the old cloudflared on its own metrics address');
+  assert.deepEqual(failures, ['Cloudflare tunnel stopped'], 'the outage is reported like any stopped tunnel');
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com', 'a ready replacement is kept');
+  assert.equal(children.length, 2);
+});
+test('a warm tunnel that is briefly reconnecting is kept', async t => {
+  let spawned = 0, checks = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 2000, readyImpl: async () => ++checks > 2 });
+  const origin = await transport.ensure(19410);
+  assert.equal(await transport.ensure(19410), origin);
+  assert.equal(spawned, 1);
+  assert.equal(checks, 3);
+});
+test('a warm tunnel whose readiness cannot be read is kept', async t => {
+  let spawned = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 50, readyImpl: async () => undefined });
+  const origin = await transport.ensure(19410);
+  assert.equal(await transport.ensure(19410), origin);
+  assert.equal(spawned, 1);
+});
+test('a warm tunnel whose public hostname Cloudflare deleted is replaced once it is past the negative-cache window', async t => {
+  let spawned = 0, now = 1_000_000;
+  const dead = new Set();
+  const transport = await setup(t, () => numberedChild(++spawned), {
+    readyImpl: async () => true, staleDnsAfterMs: 120_000, now: () => now,
+    dnsProbeImpl: async origin => { if (dead.has(origin)) throw Object.assign(new Error('gone'), { code: 'DNS_STATUS_3' }); return true; },
+  });
+  const first = await transport.ensure(19410);
+  dead.add(first);
+  assert.equal(await transport.ensure(19410), first, 'a just-published hostname may still be negatively cached somewhere');
+  now += 120_000;
+  assert.equal(await transport.ensure(19410), 'https://fixture-2.trycloudflare.com');
+  assert.equal(spawned, 2);
+});
+test('default readiness check reads cloudflared /ready: 200 ready, 503 not ready, anything else unknown', async t => {
+  const { createServer } = await import('node:http');
+  let status = 200;
+  const server = createServer((request, response) => { response.statusCode = request.url === '/ready' ? status : 404; response.end('{}'); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const transport = await setup(t, () => new Child());
+  const address = '127.0.0.1:' + server.address().port;
+  assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), true);
+  status = 503; assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), false);
+  status = 404; assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), undefined);
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  assert.equal(await transport.readyCheck(address, AbortSignal.timeout(2000)), undefined);
+});
+test('a stop() while a warm tunnel is being checked starts no new tunnel', async t => {
+  let spawned = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 50, readyImpl: async () => { await gate; return false; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const pending = transport.ensure(19410, { verify: 'dns' });
+  await new Promise(setImmediate);
+  await transport.stop();
+  release();
+  await assert.rejects(pending, /Cloudflare startup failed \(closed: ABORTED\)/);
+  assert.equal(spawned, 1);
+  assert.equal(transport.running, false);
+});
+test('a close() while a warm tunnel is being checked fails as closed', async t => {
+  let spawned = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const transport = await setup(t, () => {
+    const child = numberedChild(++spawned);
+    child.kill = function (signal) { setTimeout(() => { this.signalCode = signal; this.emit('exit', null, signal); }, 300); return true; };
+    return child;
+  }, { readyGraceMs: 50, readyImpl: async () => { await gate; return false; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const pending = transport.ensure(19410, { verify: 'dns' });
+  await new Promise(setImmediate);
+  const closing = transport.close();
+  release();
+  await assert.rejects(pending, /Cloudflare transport is closed/);
+  await closing;
+  assert.equal(spawned, 1);
+});
+test('concurrent links on a lost tunnel check it once and start one replacement', async t => {
+  let spawned = 0, checks = 0;
+  const transport = await setup(t, () => numberedChild(++spawned), { readyGraceMs: 0, readyImpl: async address => { checks++; return address !== '127.0.0.1:40001'; } });
+  await transport.ensure(19410, { verify: 'dns' });
+  const [a, b] = await Promise.all([transport.ensure(19410), transport.ensure(19410)]);
+  assert.equal(a, 'https://fixture-2.trycloudflare.com'); assert.equal(b, a);
+  assert.equal(spawned, 2);
+  assert.equal(checks, 1);
+});
+test('readiness grace and DNS age must be whole milliseconds', async () => {
+  for (const options of [{ readyGraceMs: NaN }, { readyGraceMs: -1 }, { staleDnsAfterMs: 1.5 }]) {
+    assert.throws(() => new CloudflareTransport({ binaryPath: '/fixture/cloudflared', stateDir: '/tmp/x', ...options }), /Invalid Cloudflare readiness timing/);
+  }
 });
