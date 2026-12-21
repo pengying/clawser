@@ -5,8 +5,10 @@ import { PassThrough } from 'node:stream';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
 import { execFileSync } from 'node:child_process';
 import { CloudflareTransport, httpsProbe } from '../src/cloudflare-transport.mjs';
 
@@ -67,6 +69,7 @@ test('native HTTP lookup is deferred until public DNS has a usable answer', asyn
 });
 
 function hasOpenssl() { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } }
+function hasIPv6Loopback() { return os.networkInterfaces().lo?.some(address => address.family === 'IPv6' && address.address === '::1') === true; }
 function registeredChild() {
   const child = new Child();
   setImmediate(() => child.stdout.write('https://fixture.trycloudflare.com\nRegistered tunnel connection\n'));
@@ -179,12 +182,47 @@ test('HTTPS probe dials the resolved address but keeps the hostname for SNI, Hos
   assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), true);
   assert.deepEqual(names, ['fixture.trycloudflare.com']);
   assert.deepEqual(seen, [{ host: `fixture.trycloudflare.com:${port}`, servername: 'fixture.trycloudflare.com', path: '/browser/assets/probe.css' }]);
+  // Without family autoselection, Node asks the lookup for one address instead of all of them.
+  const autoSelect = net.getDefaultAutoSelectFamily();
+  net.setDefaultAutoSelectFamily(false);
+  try { assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), true); }
+  finally { net.setDefaultAutoSelectFamily(autoSelect); }
+  seen.pop(); names.pop();
   await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/missing`, { signal: signal(), resolve, ca }), { code: 'HTTP_404' });
   // The certificate is still verified: against the system CAs by default, and against the requested hostname.
   await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' });
   await assert.rejects(httpsProbe(`https://other.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve, ca }), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
   await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${port}/browser/assets/probe.css`, { signal: signal(), resolve: async () => [], ca }), { code: 'ENODATA' });
   assert.equal(seen.length, 2);
+});
+
+test('a stalled HTTPS probe fails as a timeout, not an abort', async t => {
+  // Accepts the connection and never answers the TLS handshake.
+  const sockets = new Set(), server = net.createServer(socket => sockets.add(socket));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { for (const socket of sockets) socket.destroy(); return new Promise(resolve => server.close(resolve)); });
+  const started = Date.now();
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(200), resolve: async () => ['127.0.0.1'] }),
+    error => { assert.equal(error.name, 'TimeoutError'); return true; });
+  assert.ok(Date.now() - started < 2000);
+  await assert.rejects(httpsProbe('https://fixture.trycloudflare.com/browser/assets/probe.css', { signal: AbortSignal.abort(), resolve: async () => assert.fail('no lookup after an abort') }), { name: 'AbortError' });
+});
+
+test('an HTTPS probe answered with a protocol switch fails instead of waiting forever', { skip: !hasOpenssl() && 'openssl is not installed' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const server = tls.createServer({ key, cert }, socket => socket.once('data', () => socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await assert.rejects(httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(3000), resolve: async () => ['127.0.0.1'], ca }), { code: 'ECONNRESET' });
+});
+
+test('an HTTPS probe reaches a tunnel Cloudflare DNS gives only an IPv6 address for', { skip: (!hasOpenssl() || !hasIPv6Loopback()) && 'needs openssl and IPv6 loopback' }, async t => {
+  const { ca, key, cert } = await tlsFixture(t);
+  const server = https.createServer({ key, cert }, (_request, response) => response.writeHead(200).end());
+  await new Promise(resolve => server.listen(0, '::1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.mock.method(globalThis, 'fetch', async url => Response.json(/type=AAAA$/.test(url) ? { Status: 0, Answer: [{ type: 28, data: '::1' }] } : { Status: 0, Answer: [] }));
+  assert.equal(await httpsProbe(`https://fixture.trycloudflare.com:${server.address().port}/browser/assets/probe.css`, { signal: AbortSignal.timeout(3000), ca }), true);
 });
 
 test('default HTTPS probe reports NXDOMAIN from Cloudflare DNS', async t => {

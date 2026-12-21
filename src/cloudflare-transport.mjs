@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import https from 'node:https';
-import { isIPv4 } from 'node:net';
+import { isIPv4, isIPv6 } from 'node:net';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,43 +23,63 @@ const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, millise
 
 // Cloudflare's own resolver knows a new quick-tunnel hostname 10 to 25 seconds before most others, and a resolver
 // asked in that gap caches NXDOMAIN for it, so asking the system resolver could fail every check until the deadline.
-// Both readiness checks therefore ask Cloudflare's DNS directly. Answers the A record's IPv4 addresses, none while
-// the name has no address yet, and throws DNS_STATUS_<rcode> for an error answer (3 is NXDOMAIN).
-export async function cloudflareAddresses(name, signal) {
-  const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=A', {
-    headers: { accept: 'application/dns-json' }, signal,
+// Both readiness checks therefore ask Cloudflare's DNS directly. Answers the record's addresses, none while the name
+// has none yet, and throws DNS_STATUS_<rcode> for an error answer (3 is NXDOMAIN).
+export async function cloudflareAddresses(name, signal, type = 'A') {
+  const response = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=' + type, {
+    headers: { accept: 'application/dns-json' }, signal, redirect: 'error',
   });
-  if (!response.ok) throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error('DNS service response unsuccessful'), { code: 'HTTP_' + response.status });
+  }
   const result = await response.json();
-  if (Number.isInteger(result.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
-  if (result.Status !== 0 || !Array.isArray(result.Answer)) return [];
-  return result.Answer.filter(answer => answer?.type === 1 && isIPv4(answer.data)).map(answer => answer.data);
+  if (Number.isInteger(result?.Status) && result.Status !== 0) throw Object.assign(new Error('DNS response not ready'), { code: 'DNS_STATUS_' + result.Status });
+  if (result?.Status !== 0 || !Array.isArray(result.Answer)) return [];
+  const [record, valid] = type === 'AAAA' ? [28, isIPv6] : [1, isIPv4];
+  return result.Answer.filter(answer => answer?.type === record && valid(answer.data)).map(answer => answer.data);
+}
+// IPv4 addresses first, then IPv6. A failed A query fails the lookup; the AAAA query can only add addresses.
+async function cloudflareLookup(name, signal) {
+  const [v4, v6] = await Promise.allSettled([cloudflareAddresses(name, signal, 'A'), cloudflareAddresses(name, signal, 'AAAA')]);
+  if (v4.status === 'rejected') throw v4.reason;
+  return [...v4.value, ...(v6.status === 'fulfilled' ? v6.value : [])];
 }
 // GETs `url` and answers true for a 2xx status. Only the connection's address comes from `resolve`; the hostname
 // stays the TLS server name and Host header, and the certificate is verified against it and the system CAs as usual
 // (`ca` is for tests).
-export function httpsProbe(url, { signal, resolve = cloudflareAddresses, ca } = {}) {
-  const target = new URL(url);
-  if (target.protocol !== 'https:') return Promise.reject(new Error('Readiness probe requires HTTPS'));
-  const lookup = (hostname, options, callback) => {
-    resolve(hostname, signal).then(addresses => {
-      if (!addresses.length) throw Object.assign(new Error('DNS response has no address'), { code: 'ENODATA' });
-      if (options?.all) callback(null, addresses.map(address => ({ address, family: 4 })));
-      else callback(null, addresses[0], 4);
-    }).catch(error => callback(error));
-  };
+export function httpsProbe(url, { signal, resolve = cloudflareLookup, ca } = {}) {
   return new Promise((settle, fail) => {
+    signal?.throwIfAborted();
+    const target = new URL(url);
+    if (target.protocol !== 'https:') throw new Error('Readiness probe requires HTTPS');
+    // Called back on a later tick, as dns.lookup does, so a throwing callback is never called twice.
+    const lookup = (hostname, options, callback) => {
+      resolve(hostname, signal).then(addresses => {
+        if (!addresses.length) throw Object.assign(new Error('DNS response has no address'), { code: 'ENODATA' });
+        return addresses.map(address => ({ address, family: isIPv6(address) ? 6 : 4 }));
+      }).then(
+        entries => process.nextTick(() => options?.all ? callback(null, entries) : callback(null, entries[0].address, entries[0].family)),
+        error => process.nextTick(() => callback(error)),
+      );
+    };
+    // https.request reports an aborted signal as its own AbortError; report the signal's reason, so a timeout
+    // reads as TIMEOUT rather than ABORTED.
+    const failed = error => fail(signal?.aborted ? signal.reason : error);
     const request = https.request({ hostname: target.hostname, port: target.port || 443, path: target.pathname + target.search, method: 'GET', lookup, agent: false, signal, ...(ca ? { ca } : {}) }, response => {
-      response.on('error', fail);
+      response.on('error', failed);
       const status = response.statusCode;
-      response.destroy();
       if (status >= 200 && status < 300) settle(true);
       else fail(Object.assign(new Error('HTTP health response unsuccessful'), { code: 'HTTP_' + status }));
+      response.destroy();
     });
-    request.on('error', fail);
+    request.on('error', failed);
+    // A request can also end with neither, for example on a 101 response nobody upgrades.
+    request.on('close', () => failed(Object.assign(new Error('Connection closed without a response'), { code: 'ECONNRESET' })));
     request.end();
   });
 }
+
 // Each cloudflared's own metrics listener (--metrics 127.0.0.1:0 picks the port), as it announced it.
 const metricsAddresses = new WeakMap();
 
