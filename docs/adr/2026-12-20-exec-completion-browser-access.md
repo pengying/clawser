@@ -1,4 +1,4 @@
-# Browser access in host-started turns in the owner's own DM
+# Browser access in turns that continue the owner's own command
 
 Date: 2026-12-20. Status: accepted (1.1.4).
 
@@ -7,76 +7,84 @@ Date: 2026-12-20. Status: accepted (1.1.4).
 The trusted browser policy (`src/browser-policy.mjs`) allowed ordinary browser
 tools only in turns with `requester.senderIsOwner === true`, a sender ID (or the
 administrative webchat main shape), and complete session, run and tool-call IDs.
-When a background `exec` finishes, OpenClaw starts a new turn in the same
-session, and that turn has no sender ID. On 2026-12-21 at 01:35Z, a browser call
-in such a turn, in Peng's Telegram DM thread
-(`agent:main:telegram:direct:<owner>:thread:<owner>:<thread>`), was refused.
+A command that keeps running after its turn ends starts a new turn in the same
+session when it finishes, and that turn has no sender ID. On 2026-12-21 at
+01:35Z, a browser call in such a turn was refused in Peng's Telegram DM thread
+(`agent:main:telegram:direct:<owner>:thread:<owner>:<thread>`).
 
 What OpenClaw 2026.12.1 puts in the trusted-tool-policy context
 (`src/agents/agent-tools.before-tool-call.policy.ts` `buildToolContext`) is
 `sessionKey`, `sessionId`, `runId`, `toolCallId`, `channelId`, `requester`,
-`trigger` and `execRequestOwners`. It does not include `inputProvenance`, cron
-job creators, heartbeat identity or session delivery records.
+`trigger` and `execRequestOwners`. It does not include `inputProvenance` or the
+event's `source`.
 
-- `trigger` is `"event"` for a turn started by session events
-  (`auto-reply/reply/reply-turn-kind.ts`). Scheduled automation is `"cron"`, and
-  Gateway-dispatched turns such as subagent announces are `"user"`.
-- For an event turn, `requester.senderIsOwner` is the host's own owner decision
-  (`auto-reply/reply/session-event-context.ts`). It binds the owner's authority
-  only from:
-  - the starting turn's admin operator authority, when that turn owned the
-    session (`ownerContinuation`);
-  - a recorded cron requester;
-  - the command owner, which needs the starting requester's sender ID in
-    `commands.ownerAllowFrom`.
-
-  Owner authority is re-checked while the turn runs. The binding sets a sender ID
-  only on the command-owner path, and only when the delivery channel matches.
-- The transcript's `senderIsOwner` for such a message is always `false`
-  (`sessions/user-turn-transcript.metadata.ts`, which keeps it only for
-  `external_user` provenance). It says nothing about the policy context.
+- `trigger` is `"event"` for every session-event turn: exec completions, tool
+  handoffs, webhook wakes, device notifications, plugin events, cron notices
+  and failure repairs, and restart resumes (`auto-reply/reply/reply-turn-kind.ts`).
+- On those turns OpenClaw often sets `requester.senderIsOwner: true` with no
+  sender ID, including for webhooks, device notifications (whose text comes from
+  other people), cron notices and restart resumes. The paths are
+  `sessionPrincipalTurn` in `session-event-handoff.ts`, and the operator,
+  requester and cron owner bindings in `session-event-context.ts`.
+- `execRequestOwners` (`infra/exec-request-context.ts`) lists the runs that
+  started the commands a turn continues. It comes from process-local
+  AsyncContext state, never from JSON, tool params, message text or plugins.
+  Only exec completions and tool handoffs carry it. An `exec` with
+  `background: true` passes no request owners (`agents/bash-tools.exec-run.ts`),
+  so its completion has none. A command started in a continuation turn inherits
+  the original owners.
+- The transcript stores `senderIsOwner` for such a message as `false`
+  whatever the policy context held (`sessions/user-turn-transcript.metadata.ts`).
+- The policy has no matcher, so it sees every tool call, including the owner's
+  `exec` call.
 
 ## Decision
 
-A browser call is also allowed when all of these hold:
+The policy remembers, in memory per policy generation, the session key and run
+ID of every tool call that passes the full owner check in a `direct`/`dm` session
+(or its thread). It keeps at most 1024, dropping the least recently used first.
+A browser call without a sender is allowed only when all of these hold:
 
 - `trigger === "event"`;
-- `requester.senderIsOwner === true`, `requester.channel` is set, and there is no
-  `senderId` property at all (a malformed one never counts as absent);
-- the session, run and tool-call IDs are present;
-- the session key is a `direct`/`dm` session (and its threads) that passes the
-  existing private-session check, and its `<channel>:<peer>` is listed exactly in
-  the current config's `commands.ownerAllowFrom`.
+- the session, run and tool-call IDs are present, and the session is a
+  `direct`/`dm` session;
+- the requester is absent, or names no `senderId` and is not
+  `senderIsOwner: false`;
+- `execRequestOwners` is a non-empty dense array. Every entry names a remembered
+  run in this session other than the current one, with this session key and this
+  turn's session ID. After compaction, OpenClaw moves the owner to the new
+  incarnation; after `/new`, it does not.
 
 Every refused browser call logs the shape of its host context: which fields are
-present, `trigger`, and the session class. It logs no IDs, so the next refusal
-shows which condition failed.
+present, `trigger`, the session class, and how many owner runs it names and how
+many of those the policy remembers. It logs no IDs.
 
 ## Deliberately not done
 
-- **A record of owner runs keyed on `execRequestOwners`.** This was the first
-  version, never deployed. `exec` with `background: true` passes no request
-  owners (`agents/bash-tools.exec-run.ts`), so its completion has no
-  `execRequestOwners`, and that design missed the common case. The host's owner
-  decision covers both kinds of exec.
+- **Keying on `requester.senderIsOwner` without a sender ID.** This version was
+  built and reviewed, but never deployed. OpenClaw sets that shape on webhook
+  wakes, device notifications, cron notices and restart resumes too, and the
+  context cannot tell them from an exec completion.
+- **`exec` with `background: true`.** Its completion names no owner run, so
+  nothing trustworthy ties it to the owner. It stays refused. The proper fix is
+  upstream: give the tool-policy context the event source or provenance, or let
+  background execs keep their request owners.
 - **The main session.** Under OpenClaw's default `dmScope: "main"`, every DM
-  shares `agent:<id>:main`, and so does every group under `groupScope: "main"`.
-  Event turns there stay refused, even though Peng's config uses per-peer DMs.
-- **Subagent and ACP completions.** They arrive as `trigger: "user"` with no
-  sender ID and stay refused.
-- **Cron and heartbeats.** They run as `trigger: "cron"`, or in `:cron:` sessions,
-  and stay refused. Nothing in the context says reliably who created a job.
-- **`browser_handoff`.** It keeps its own owner check (`src/authorization.mjs`)
-  and still needs a native owner sender.
+  shares it.
+- **Subagent and ACP completions, cron and heartbeats.** They carry no
+  `execRequestOwners`.
+- **Surviving a restart.** Remembered runs are in memory only, as OpenClaw's
+  exec owners are, so this fails closed.
+- **`browser_handoff`.** It keeps its own owner check (`src/authorization.mjs`).
 
 ## Remaining risk
 
-- **Prompt injection.** An event turn's prompt includes what the event carries:
-  command output, a tool handoff's result, and passive system notices queued for
-  the session. If that text came from a web page or another person, it can steer
-  the agent in a turn that may use the browser. The owner's own next turn would
-  read the same text, but this turn runs unattended.
-- **Unverified live shape.** Peng's refused turn was not observed directly in the
-  policy context, so it is not proven that it carried
-  `senderIsOwner === true`. If it carried `false` or nothing, the turn stays
-  refused, and the new log line shows that.
+- **Untrusted text in the prompt.** A continuation turn's prompt contains the
+  command's output, or a tool handoff's result. A tool handoff also drains the
+  passive system notices queued for the session. If any of that text came from a
+  web page or another person, it can steer the agent while browser access is
+  open. The owner's own next turn would read the same text, but this turn runs
+  unattended.
+- **Unverified live shape.** It is not proven that Peng's refused turn carried
+  `execRequestOwners`. If it came from a `background: true` exec, it is still
+  refused, and the log line shows `execRequestOwners: 0`.

@@ -604,15 +604,21 @@ attribution and group ownership still require native per-sender identity. The
 complete native lifecycle, active browser binding, profile routing and handoff
 fence continue to apply.
 
-A background `exec` that finishes, and other host events, start a new turn
-with no sender ID. Ordinary browser tools are allowed in such a turn when
-OpenClaw marks it `trigger="event"`, gives the requester `senderIsOwner=true`
-with no sender ID, and it runs in a `direct`/`dm` session (or its thread) whose
-`<channel>:<peer>` is listed exactly in `commands.ownerAllowFrom`, which is the
-owner's own DM. The main session, groups and channels, other people's DMs,
-subagent and ACP completions, cron and heartbeats stay denied. The Gateway log
-records the context shape of each refused browser call, without identifiers.
-`browser_handoff` still requires a native owner sender.
+A command that finishes after its turn ends starts a new turn with no sender
+ID. Ordinary browser tools are allowed in that turn when OpenClaw marks it
+`trigger="event"` and runs it in a `direct`/`dm` session (or its thread), the
+requester names no sender and is not marked a non-owner, and every run OpenClaw
+lists in `execRequestOwners` passed the full owner check in that session, as
+seen by this plugin generation. That covers an `exec` that kept running after
+its yield window, and tool handoffs. The completion of an `exec` run with
+`background: true` names no such run, and OpenClaw also starts sender-less event
+turns for webhooks, device notifications, cron notices and restarts that the
+policy cannot tell apart from it, so it stays denied. So do the main session,
+groups and channels, other people's DMs, subagent and ACP completions, cron,
+heartbeats, and completions of commands started before the Gateway restarted or
+the plugin reloaded. The Gateway log records the context shape of each refused
+browser call, without identifiers. `browser_handoff` still requires a native
+owner sender.
 
 Only the owner's explicit request authorizes returning a link to that **same
 requesting group/thread**. Disclose that any member can claim its one-use bearer
