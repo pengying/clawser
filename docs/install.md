@@ -604,6 +604,17 @@ attribution and group ownership still require native per-sender identity. The
 complete native lifecycle, active browser binding, profile routing and handoff
 fence continue to apply.
 
+A background `exec` that finishes starts a new turn in the session that ran it,
+with no sender. Ordinary browser tools are allowed in that turn when OpenClaw
+marks it `trigger="event"`, it runs in a private session (`agent:<agent>:main` or
+a `direct`/`dm` session, never a group or channel), and every run it lists in
+`execRequestOwners` passed the full owner check in that same session and
+incarnation, as seen by this plugin generation. A turn that names a non-owner
+sender is refused. Subagent and ACP completions, cron, heartbeats, hooks and
+automations carry no comparable host record and remain denied, and so does a
+completion of a command started before the Gateway restarted or the plugin
+reloaded. `browser_handoff` still requires a native owner sender.
+
 Only the owner's explicit request authorizes returning a link to that **same
 requesting group/thread**. Disclose that any member can claim its one-use bearer
 URL first. Other members cannot invoke browser tools or create, inspect, wait on
